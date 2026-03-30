@@ -1,0 +1,162 @@
+"""Pipeline state management for resume and crash recovery."""
+
+import json
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+
+# Canonical step names in execution order
+STEP_NAMES: List[str] = [
+    "step01_roi_selection",
+    "step02_merge_crop",
+    "step03_motion_detect",
+    "step04_sleap_inference",
+    "step05_sleap_to_argos",
+    "step06_stitch_merge",
+    "step07_reconstruct",
+    "step08_metrics",
+    "step09_visualization",
+    "step10_labelled_video",
+    "step11_notebook",
+]
+
+VALID_STATUSES = {"pending", "running", "complete", "failed", "skipped"}
+
+STATE_FILENAME = "pipeline_state.json"
+
+
+class PipelineState:
+    """Track pipeline step completion for resume and crash recovery.
+
+    Persists state as a JSON file in the session output directory.
+    """
+
+    def __init__(self, session_dir: Path, session_id: str = "") -> None:
+        self.session_dir = session_dir
+        self.state_path = session_dir / STATE_FILENAME
+        self.session_id = session_id or session_dir.name
+        self._data: dict = {}
+        self._load_or_init()
+
+    def _load_or_init(self) -> None:
+        if self.state_path.exists():
+            with open(self.state_path) as fh:
+                self._data = json.load(fh)
+            # Recover any steps left in "running" state (crash detection)
+            for name, info in self._data.get("steps", {}).items():
+                if info.get("status") == "running":
+                    logging.warning(
+                        f"Step '{name}' was left in 'running' state "
+                        f"(probable crash). Marking as 'failed'.")
+                    info["status"] = "failed"
+                    info["error"] = "Interrupted (crash or forced exit)"
+            self._save()
+            logging.info(f"Pipeline state loaded from {self.state_path.name}")
+        else:
+            self._data = {
+                "session_id": self.session_id,
+                "started_at": datetime.now().isoformat(),
+                "steps": {
+                    name: {"status": "pending"}
+                    for name in STEP_NAMES
+                },
+            }
+            self._save()
+
+    def _save(self) -> None:
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.state_path, "w") as fh:
+            json.dump(self._data, fh, indent=2)
+
+    # ── Step status ─────────────────────────────────────────────────────────
+
+    def get_status(self, step_name: str) -> str:
+        return self._data["steps"].get(step_name, {}).get("status", "pending")
+
+    def mark_running(self, step_name: str) -> None:
+        self._data["steps"].setdefault(step_name, {})
+        self._data["steps"][step_name]["status"] = "running"
+        self._data["steps"][step_name]["started_at"] = datetime.now().isoformat()
+        self._save()
+
+    def mark_complete(self, step_name: str,
+                      outputs: Optional[List[str]] = None) -> None:
+        info = self._data["steps"].setdefault(step_name, {})
+        info["status"] = "complete"
+        info["completed_at"] = datetime.now().isoformat()
+        if outputs:
+            info["outputs"] = outputs
+        self._save()
+
+    def mark_failed(self, step_name: str, error: str = "") -> None:
+        info = self._data["steps"].setdefault(step_name, {})
+        info["status"] = "failed"
+        info["error"] = error
+        info["failed_at"] = datetime.now().isoformat()
+        self._save()
+
+    def mark_skipped(self, step_name: str, reason: str = "") -> None:
+        info = self._data["steps"].setdefault(step_name, {})
+        info["status"] = "skipped"
+        if reason:
+            info["reason"] = reason
+        self._save()
+
+    def reset_step(self, step_name: str) -> None:
+        self._data["steps"][step_name] = {"status": "pending"}
+        self._save()
+
+    # ── Queries ─────────────────────────────────────────────────────────────
+
+    def is_complete(self, step_name: str) -> bool:
+        return self.get_status(step_name) == "complete"
+
+    def get_resume_step(self) -> Optional[str]:
+        """Return the first step that is not complete or skipped."""
+        for name in STEP_NAMES:
+            status = self.get_status(name)
+            if status not in ("complete", "skipped"):
+                return name
+        return None
+
+    def summary(self) -> Dict[str, str]:
+        """Return {step_name: status} for all steps."""
+        return {
+            name: self.get_status(name) for name in STEP_NAMES
+        }
+
+    def print_status(self) -> None:
+        """Print a formatted status table to the logger."""
+        logging.info("Pipeline status:")
+        for i, name in enumerate(STEP_NAMES, 1):
+            status = self.get_status(name)
+            icon = {"complete": "+", "failed": "X", "running": ">",
+                    "skipped": "-", "pending": " "}.get(status, "?")
+            logging.info(f"  [{icon}] Step {i:02d}: {name:30s}  ({status})")
+
+    # ── Prerequisites ───────────────────────────────────────────────────────
+
+    def validate_prerequisites(self, step_name: str) -> List[str]:
+        """Return list of missing prerequisite steps (not complete/skipped).
+
+        Each step requires all previous steps to be complete or skipped.
+        """
+        missing = []
+        for name in STEP_NAMES:
+            if name == step_name:
+                break
+            status = self.get_status(name)
+            if status not in ("complete", "skipped"):
+                missing.append(name)
+        return missing
+
+    # ── Metadata ────────────────────────────────────────────────────────────
+
+    def set_metadata(self, key: str, value) -> None:
+        self._data[key] = value
+        self._save()
+
+    def get_metadata(self, key: str, default=None):
+        return self._data.get(key, default)

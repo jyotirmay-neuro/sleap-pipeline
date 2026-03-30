@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "sleap-tracking-pipeline"
+version = "2.0.0"
+description = "End-to-end pipeline for multi-animal tracking with SLEAP and Argos"
+requires-python = ">=3.11,<3.14"
+license = {text = "MIT"}
+
+dependencies = [
+    # Core scientific stack
+    "numpy",
+    "scipy",
+    "pandas",
+    "scikit-learn",
+
+    # Video I/O
+    "opencv-contrib-python",
+    "imageio",
+    "imageio-ffmpeg>=0.5.0",
+
+    # SLEAP I/O (full sleap installed separately for GPU support)
+    "sleap-io>=0.6.4",
+
+    # Data storage
+    "h5py>=3.8.0",
+    "tables",
+
+    # Geometry
+    "shapely>=2.0",
+
+    # Visualization
+    "napari[all]",
+    "matplotlib",
+
+    # Qt (pin to Qt5 — avoids conflict with argos PyQt5 requirement)
+    "PyQt5",
+
+    # Config & CLI
+    "pyyaml",
+    "tqdm",
+
+    # Notebook generation
+    "nbformat",
+
+    # Lazy video loading for napari
+    "dask[array]",
+]
+
+[project.optional-dependencies]
+sleap = ["sleap[nn]"]
+argos = ["argos-tracker"]
+dev = ["pytest", "pytest-cov"]
+
+[project.scripts]
+sleap-pipeline = "sleap_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,100 @@
+"""Step 7: Reconstruct full-length tracking from shortened tracks.
+
+Maps shortened-video tracking data back to original video frame indices
+and forward-fills removed frames (no movement = same position).
+"""
+
+import logging
+from pathlib import Path
+from typing import List, Tuple
+
+import numpy as np
+
+from sleap_pipeline.frame_remap import FrameRemap
+from sleap_pipeline.io_utils import save_hdf5
+
+
+def run(shortened_tracks: np.ndarray, node_names: List[str],
+        frame_remap: FrameRemap, output_dir: Path, cfg: dict,
+        transform=None, merged_video=None) -> Tuple[np.ndarray, Path]:
+    """Reconstruct full-length tracks from motion-shortened data.
+
+    Parameters
+    ----------
+    shortened_tracks : ndarray, shape (n_short_frames, n_tracks, n_nodes, 2)
+        Stitched tracks from Step 6.
+    node_names : list of str
+    frame_remap : FrameRemap
+        Mapping from Step 3.
+    output_dir : Path
+        Session output directory.
+    cfg : dict
+        Pipeline config.
+    transform : CoordTransform, optional
+    merged_video : Path, optional
+
+    Returns
+    -------
+    full_tracks : ndarray, shape (n_original_frames, n_tracks, n_nodes, 2)
+    h5_path : Path
+    """
+    if frame_remap.is_identity:
+        logging.info("Step 7: identity remap — no reconstruction needed.")
+        h5_path = save_hdf5(
+            output_dir, shortened_tracks, node_names,
+            fps=cfg["tracking"].get("fps_fallback", 30.0),
+            vid_id=output_dir.name,
+            frame_map=None,
+            transform=transform or _identity_transform(),
+            merged_video=merged_video,
+            filename="full_length_tracks.h5")
+        return shortened_tracks, h5_path
+
+    total_frames = frame_remap.total_original_frames
+    n_short = shortened_tracks.shape[0]
+    _, n_tracks, n_nodes, n_dims = shortened_tracks.shape
+
+    logging.info(
+        f"Step 7: reconstructing {total_frames} original frames "
+        f"from {n_short} shortened frames")
+
+    full_tracks = np.full(
+        (total_frames, n_tracks, n_nodes, n_dims), np.nan,
+        dtype=shortened_tracks.dtype)
+
+    # Place shortened data at correct original positions
+    kept = frame_remap.get_kept_frames()
+    n_place = min(len(kept), n_short)
+    for i in range(n_place):
+        orig_idx = kept[i]
+        if orig_idx < total_frames:
+            full_tracks[orig_idx] = shortened_tracks[i]
+
+    # Forward-fill: removed frames inherit previous frame's data
+    n_filled = 0
+    for f in range(1, total_frames):
+        if np.all(np.isnan(full_tracks[f, :, :, 0])):
+            full_tracks[f] = full_tracks[f - 1]
+            n_filled += 1
+
+    logging.info(f"  Forward-filled {n_filled} removed frames")
+
+    h5_path = save_hdf5(
+        output_dir, full_tracks, node_names,
+        fps=cfg["tracking"].get("fps_fallback", 30.0),
+        vid_id=output_dir.name,
+        frame_map=None,
+        transform=transform or _identity_transform(),
+        merged_video=merged_video,
+        filename="full_length_tracks.h5")
+
+    logging.info(
+        f"Step 7 complete -> {h5_path.name} "
+        f"({full_tracks.shape[0]} frames, "
+        f"{full_tracks.nbytes / 1e6:.0f} MB)")
+    return full_tracks, h5_path
+
+
+def _identity_transform():
+    from sleap_pipeline.coord_transform import CoordTransform
+    return CoordTransform(no_crop=True)

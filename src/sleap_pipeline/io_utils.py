@@ -1,0 +1,359 @@
+"""HDF5, CSV, and SLEAP SLP file I/O utilities."""
+
+import inspect
+import logging
+import traceback
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import h5py
+import numpy as np
+import pandas as pd
+import sleap_io
+
+from sleap_pipeline.coord_transform import CoordTransform
+
+
+def save_hdf5(output_dir: Path, tracks: np.ndarray, node_names: List[str],
+              fps: float, vid_id: str, frame_map, transform: CoordTransform,
+              merged_video, filename: str = "processed_tracks.h5") -> Path:
+    """Save processed tracks and metadata to an HDF5 file."""
+    p = output_dir / "data" / filename
+    (output_dir / "data").mkdir(parents=True, exist_ok=True)
+    with h5py.File(p, "w") as fh:
+        fh.create_dataset("tracks", data=tracks,
+                          compression="gzip", compression_opts=4)
+        fh.create_dataset("node_names",
+                          data=np.array(node_names, dtype="S"))
+        fh.attrs["fps"] = fps
+        fh.attrs["vid_id"] = vid_id
+        fh.attrs["n_tracks"] = tracks.shape[1]
+        fh.attrs["n_frames"] = tracks.shape[0]
+        fh.attrs["n_nodes"] = tracks.shape[2]
+        fh.attrs["crop_x0"] = transform.crop_x0
+        fh.attrs["crop_y0"] = transform.crop_y0
+        fh.attrs["crop_x1"] = transform.crop_x1
+        fh.attrs["crop_y1"] = transform.crop_y1
+        fh.attrs["no_crop"] = transform.no_crop
+        if merged_video:
+            fh.attrs["merged_video_path"] = str(merged_video)
+        if frame_map:
+            fh.create_dataset(
+                "frame_map/video_path",
+                data=np.array([m["video_path"] for m in frame_map], dtype="S"))
+            fh.create_dataset(
+                "frame_map/frame_idx",
+                data=np.array([m["frame_idx"] for m in frame_map], dtype=np.int32))
+            fh.create_dataset(
+                "frame_map/chunk_idx",
+                data=np.array([m["chunk_idx"] for m in frame_map], dtype=np.int32))
+    logging.info(f"Saved HDF5 -> {p.name}")
+    return p
+
+
+def save_csvs(output_dir: Path, perframe_df, rolling_df, cumulative_df,
+              summary_df, interanimal_df, zone_trans_df,
+              suffix: str = "") -> None:
+    """Save all metric DataFrames as CSV files."""
+    dd = output_dir / "data"
+    dd.mkdir(parents=True, exist_ok=True)
+    for df, nm in [
+        (perframe_df, "metrics_perframe"),
+        (rolling_df, "metrics_rolling"),
+        (cumulative_df, "metrics_cumulative"),
+        (summary_df, "session_summary"),
+        (interanimal_df, "interanimal_metrics"),
+        (zone_trans_df, "zone_transitions"),
+    ]:
+        if df is not None and not df.empty:
+            df.to_csv(dd / f"{nm}{suffix}.csv", index=False)
+            logging.info(f"Saved CSV -> {nm}{suffix}.csv")
+
+
+def load_hdf5_metadata(h5_path: Path) -> dict:
+    """Read metadata (attributes + node names) from a saved HDF5 file."""
+    out: dict = {}
+    with h5py.File(h5_path, "r") as fh:
+        for k in fh.attrs:
+            out[k] = fh.attrs[k]
+        raw = fh["node_names"][:]
+        out["node_names"] = [
+            n.decode() if isinstance(n, bytes) else n for n in raw
+        ]
+    return out
+
+
+def load_hdf5_tracks(h5_path: Path) -> Tuple[np.ndarray, dict]:
+    """Load tracks array and metadata from HDF5."""
+    meta = load_hdf5_metadata(h5_path)
+    with h5py.File(h5_path, "r") as fh:
+        tracks = fh["tracks"][:]
+    return tracks, meta
+
+
+def load_slp_to_array(slp_path: Path, node_names_ref=None,
+                      max_animals: int = 6
+                      ) -> Tuple[np.ndarray, List[str]]:
+    """Load a SLEAP ``.slp`` file and return a numpy array + node names."""
+    labels = sleap_io.load_slp(str(slp_path))
+    raw = labels.numpy()
+    if raw.ndim != 4:
+        raise ValueError(f"Unexpected shape {raw.shape}")
+    node_names: List[str] = [n.name for n in labels.skeletons[0].nodes]
+    n_skel = len(node_names)
+    if raw.shape[2] != n_skel:
+        if raw.shape[1] == n_skel:
+            logging.warning(f"{slp_path.name}: swapped axes; correcting.")
+            raw = np.moveaxis(raw, 1, 2)
+        else:
+            raise ValueError(
+                f"{slp_path.name}: shape {raw.shape} vs skeleton {n_skel}")
+    F, T, N, D = raw.shape
+    if F == 0:
+        raise ValueError(f"{slp_path.name}: no frames.")
+    if T == 0:
+        raise ValueError(f"{slp_path.name}: no tracks.")
+    if node_names_ref is not None and node_names_ref != node_names:
+        tgt = len(node_names_ref)
+        aligned = np.full((F, T, tgt, D), np.nan, dtype=raw.dtype)
+        for li, nm in enumerate(node_names):
+            if nm in node_names_ref:
+                aligned[:, :, node_names_ref.index(nm), :] = raw[:, :, li, :]
+        raw = aligned
+        node_names = node_names_ref
+    if T < max_animals:
+        pad = np.full((F, max_animals - T, raw.shape[2], D), np.nan,
+                       dtype=raw.dtype)
+        raw = np.concatenate([raw, pad], axis=1)
+    return raw, node_names
+
+
+def export_sleap_slp(output_dir: Path, tracks: np.ndarray,
+                     node_names: List[str], merged_video,
+                     filename: str = "merged_tracks.predictions.slp") -> None:
+    """Write a SLEAP-compatible ``.slp`` file from a processed tracks array.
+
+    Handles multiple sleap_io API versions via probe-and-fallback.
+    """
+    slp_path = output_dir / filename
+    try:
+        n_frames, n_tracks, n_nodes_arr, _ = tracks.shape
+        vf = (str(merged_video) if merged_video and Path(merged_video).exists()
+              else str(output_dir / "videos" / "merged_video.mp4"))
+        if not (merged_video and Path(merged_video).exists()):
+            logging.warning(
+                "merged_video.mp4 not found; .slp will need manual re-linking.")
+
+        node_objs = [sleap_io.Node(name=n) for n in node_names]
+        skeleton = sleap_io.Skeleton(nodes=node_objs)
+        skel_nodes = list(skeleton.nodes)
+        slp_tracks = [sleap_io.Track(name=f"animal_{t}")
+                       for t in range(n_tracks)]
+        video = sleap_io.Video(filename=vf)
+
+        _build_instance = _make_instance_builder(skeleton, skel_nodes,
+                                                  slp_tracks)
+
+        lframes = []
+        for f in range(n_frames):
+            instances = []
+            for t in range(n_tracks):
+                fd = tracks[f, t]
+                if np.all(np.isnan(fd[:, 0])):
+                    continue
+                inst = _build_instance(fd, t)
+                if inst is not None:
+                    instances.append(inst)
+            if instances:
+                lframes.append(sleap_io.LabeledFrame(
+                    video=video, frame_idx=f, instances=instances))
+
+        labels = sleap_io.Labels(
+            labeled_frames=lframes,
+            skeletons=[skeleton],
+            videos=[video],
+            tracks=slp_tracks,
+        )
+        labels.save(str(slp_path))
+        logging.info(
+            f"Saved SLEAP file -> {slp_path.name} "
+            f"({len(lframes)} labeled frames, {n_tracks} tracks)")
+
+    except Exception as exc:
+        logging.error(f"SLP export FAILED: {exc}\n{traceback.format_exc()}")
+        raise
+
+
+def _make_instance_builder(skeleton, skel_nodes, slp_tracks):
+    """Return a callable that builds PredictedInstance using whatever API is available."""
+    n_nodes = len(skel_nodes)
+    dummy = np.zeros((n_nodes, 2), dtype=np.float32)
+    scores = np.ones(n_nodes, dtype=np.float32)
+
+    try:
+        pi_params = list(
+            inspect.signature(sleap_io.PredictedInstance).parameters.keys())
+    except Exception:
+        pi_params = []
+    logging.debug(f"SLP export probe -- PredictedInstance params: {pi_params}")
+
+    pts_kw = next((p for p in pi_params
+                   if p in ("points", "numpy", "points_array")), "points")
+    sc_kw = next((p for p in pi_params
+                  if p in ("score", "tracking_score")), "score")
+    tr_kw = next((p for p in pi_params if p in ("track",)), "track")
+
+    def _make_points_3col(fd: np.ndarray) -> np.ndarray:
+        pts = np.zeros((len(fd), 3), dtype=np.float32)
+        valid = ~np.isnan(fd[:, 0])
+        pts[valid, 0] = fd[valid, 0].astype(np.float32)
+        pts[valid, 1] = fd[valid, 1].astype(np.float32)
+        pts[valid, 2] = 1.0
+        pts[~valid, 2] = 0.0
+        return pts
+
+    # Approach 1: (n,3) with visibility column
+    try:
+        probe = _make_points_3col(np.vstack([
+            [[1.0, 1.0]],
+            np.full((max(0, n_nodes - 1), 2), np.nan),
+        ]))
+        sleap_io.PredictedInstance(**{
+            "skeleton": skeleton, pts_kw: probe,
+            sc_kw: 1.0, tr_kw: slp_tracks[0],
+        })
+        logging.info(f"SLP export: PredictedInstance({pts_kw}=(n,3)) [approach 1]")
+
+        def _direct_vis(fd, t):
+            return sleap_io.PredictedInstance(**{
+                "skeleton": skeleton,
+                pts_kw: _make_points_3col(fd),
+                sc_kw: 1.0, tr_kw: slp_tracks[t],
+            })
+        return _direct_vis
+    except Exception:
+        pass
+
+    # Approach 1b: (n,2) NaN passthrough
+    try:
+        nan_dummy = np.full((n_nodes, 2), np.nan, dtype=np.float32)
+        nan_dummy[0] = [1.0, 1.0]
+        sleap_io.PredictedInstance(**{
+            "skeleton": skeleton, pts_kw: nan_dummy,
+            sc_kw: 1.0, tr_kw: slp_tracks[0],
+        })
+
+        def _direct_nan(fd, t):
+            return sleap_io.PredictedInstance(**{
+                "skeleton": skeleton,
+                pts_kw: fd.astype(np.float32),
+                sc_kw: 1.0, tr_kw: slp_tracks[t],
+            })
+        return _direct_nan
+    except Exception:
+        pass
+
+    # Approach 1c: NaN->0 fallback
+    try:
+        sleap_io.PredictedInstance(**{
+            "skeleton": skeleton, pts_kw: dummy,
+            sc_kw: 1.0, tr_kw: slp_tracks[0],
+        })
+
+        def _direct_zero(fd, t):
+            return sleap_io.PredictedInstance(**{
+                "skeleton": skeleton,
+                pts_kw: np.nan_to_num(fd, nan=0.0).astype(np.float32),
+                sc_kw: 1.0, tr_kw: slp_tracks[t],
+            })
+        return _direct_zero
+    except Exception:
+        pass
+
+    # Approach 2: from_numpy keyword
+    try:
+        fn_params = list(
+            inspect.signature(
+                sleap_io.PredictedInstance.from_numpy).parameters.keys())
+        pts_kw2 = next((p for p in fn_params
+                        if p in ("points", "points_array", "numpy")), None)
+        sc_kw2 = next((p for p in fn_params
+                       if p in ("score", "tracking_score")), "score")
+        if pts_kw2:
+            sleap_io.PredictedInstance.from_numpy(**{
+                pts_kw2: dummy, "point_scores": scores,
+                sc_kw2: 1.0, "skeleton": skeleton, "track": slp_tracks[0],
+            })
+
+            def _fn_kw(fd, t):
+                fd_c = np.nan_to_num(fd, nan=0.0).astype(np.float32)
+                pt_sc = np.where(np.isnan(fd[:, 0]), 0.0, 1.0).astype(np.float32)
+                return sleap_io.PredictedInstance.from_numpy(**{
+                    pts_kw2: fd_c, "point_scores": pt_sc,
+                    sc_kw2: 1.0, "skeleton": skeleton, "track": slp_tracks[t],
+                })
+            return _fn_kw
+    except Exception:
+        pass
+
+    # Approach 3: from_numpy positional
+    try:
+        sleap_io.PredictedInstance.from_numpy(
+            dummy, scores, 1.0, skeleton, slp_tracks[0])
+
+        def _fn_pos(fd, t):
+            fd_c = np.nan_to_num(fd, nan=0.0).astype(np.float32)
+            pt_sc = np.where(np.isnan(fd[:, 0]), 0.0, 1.0).astype(np.float32)
+            return sleap_io.PredictedInstance.from_numpy(
+                fd_c, pt_sc, 1.0, skeleton, slp_tracks[t])
+        return _fn_pos
+    except Exception:
+        pass
+
+    # Approach 4: {Node: Point} dict
+    _PointCls = None
+    for _getter in [
+        lambda: sleap_io.Point,
+        lambda: sleap_io.PredictedPoint,
+        lambda: getattr(
+            __import__("sleap_io.model.instances", fromlist=["Point"]),
+            "Point"),
+        lambda: getattr(
+            __import__("sleap_io.model.instances", fromlist=["PredictedPoint"]),
+            "PredictedPoint"),
+    ]:
+        try:
+            cls = _getter()
+            cls(x=0.0, y=0.0)
+            _PointCls = cls
+            break
+        except Exception:
+            pass
+
+    if _PointCls is not None:
+        try:
+            def _dict_pt(fd, t):
+                pts = {}
+                for ni, node_obj in enumerate(skel_nodes):
+                    x, y = float(fd[ni, 0]), float(fd[ni, 1])
+                    missing = np.isnan(x) or np.isnan(y)
+                    try:
+                        pts[node_obj] = _PointCls(
+                            x=0.0 if missing else x,
+                            y=0.0 if missing else y,
+                            visible=not missing)
+                    except TypeError:
+                        pts[node_obj] = _PointCls(
+                            x=0.0 if missing else x,
+                            y=0.0 if missing else y)
+                return sleap_io.PredictedInstance(
+                    skeleton=skeleton, points=pts,
+                    track=slp_tracks[t], score=1.0)
+            _dict_pt(dummy, 0)
+            return _dict_pt
+        except Exception:
+            pass
+
+    raise RuntimeError(
+        "Cannot construct sleap_io.PredictedInstance with any known API.\n"
+        f"PredictedInstance constructor params: {pi_params}")

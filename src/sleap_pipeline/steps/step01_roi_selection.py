@@ -1,0 +1,136 @@
+"""Step 1: Interactive ROI selection via napari.
+
+Opens the first frame of the first video chunk and lets the user draw:
+  - Zone polygons (arena regions)
+  - Object ellipses (objects of interest)
+  - A single crop-region rectangle
+
+Saves results to ``analysis_config.json`` in the output directory.
+"""
+
+import json
+import logging
+from pathlib import Path
+from typing import List, Optional
+
+import cv2
+import numpy as np
+
+
+def run(video_path: Path, output_dir: Path, vid_id: str = "",
+        config_path: Optional[Path] = None) -> Path:
+    """Launch the napari ROI selection GUI.
+
+    Parameters
+    ----------
+    video_path : Path
+        Path to the first video chunk (or merged video).
+    output_dir : Path
+        Session output directory.
+    vid_id : str
+        Display name for the session.
+    config_path : Path, optional
+        Override path for analysis_config.json.
+
+    Returns
+    -------
+    Path
+        Path to the saved ``analysis_config.json``.
+    """
+    cfg_path = config_path or (output_dir / "analysis_config.json")
+
+    if cfg_path.exists():
+        logging.info(f"ROI config already exists: {cfg_path.name} — skipping.")
+        return cfg_path
+
+    import napari
+
+    fps, frame = _read_first_frame(video_path)
+    img_h, img_w = frame.shape[:2]
+
+    viewer = napari.Viewer(title=f"Mark ROIs: {vid_id or video_path.stem}")
+    viewer.add_image(frame, name="video_frame")
+
+    zones_layer = viewer.add_shapes(
+        name="Zones", shape_type="polygon",
+        edge_color="blue", face_color=[0, 0, 1, 0.1])
+    objects_layer = viewer.add_shapes(
+        name="Objects", shape_type="ellipse",
+        edge_color="red", face_color=[1, 0, 0, 0.1])
+    crop_layer = viewer.add_shapes(
+        name="Crop Region", shape_type="rectangle",
+        edge_color="green", face_color=[0, 1, 0, 0.05],
+        edge_width=3)
+
+    print(f"\n>>> ACTION REQUIRED: {vid_id or video_path.stem} <<<")
+    print("1. In 'Zones' layer, draw polygons for arena zones.")
+    print("2. In 'Objects' layer, draw ellipses for objects of interest.")
+    print("3. In 'Crop Region' layer, draw ONE rectangle for the crop area.")
+    print("4. Close napari when done.\n")
+
+    napari.run()
+
+    _save_config(cfg_path, zones_layer.data, objects_layer.data,
+                 crop_layer.data, fps, img_w, img_h)
+    return cfg_path
+
+
+def load_config(config_path: Path) -> dict:
+    """Load and return the analysis config dict."""
+    with open(config_path) as fh:
+        return json.load(fh)
+
+
+# ── Internal helpers ────────────────────────────────────────────────────────
+
+def _read_first_frame(video_path: Path):
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or np.isnan(fps) or fps <= 0:
+        fps = 30.0
+    ret, frame = cap.read()
+    cap.release()
+    if not ret:
+        raise RuntimeError(f"Could not read video: {video_path}")
+    return fps, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+
+def _save_config(cfg_path, zone_data, obj_data, crop_data, fps,
+                 img_w, img_h):
+    print("\n--- Naming ROIs ---")
+    zones = []
+    for i, z in enumerate(zone_data):
+        name = input(f"  Name for Zone {i + 1}: ").strip()
+        zones.append({"name": name, "coordinates": z.tolist()})
+
+    objects = []
+    for i, o in enumerate(obj_data):
+        name = input(f"  Name for Object {i + 1}: ").strip()
+        objects.append({"name": name, "coordinates": o.tolist()})
+
+    crop_region = None
+    if len(crop_data) >= 1:
+        if len(crop_data) > 1:
+            logging.warning("Multiple crop rectangles drawn; using the first one.")
+        rect = crop_data[0]  # shape (4, 2) — four corners in (row, col) order
+        rows, cols = rect[:, 0], rect[:, 1]
+        crop_region = {
+            "x0": max(0, int(np.min(cols))),
+            "y0": max(0, int(np.min(rows))),
+            "x1": min(img_w, int(np.max(cols))),
+            "y1": min(img_h, int(np.max(rows))),
+        }
+
+    cfg = {
+        "fps": fps,
+        "zones": zones,
+        "objects": objects,
+        "crop_region": crop_region,
+        "image_width": img_w,
+        "image_height": img_h,
+    }
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(cfg_path, "w") as fh:
+        json.dump(cfg, fh, indent=4)
+    logging.info(f"ROI config saved -> {cfg_path.name}")
+    print(f"Config saved -> {cfg_path}\n")
