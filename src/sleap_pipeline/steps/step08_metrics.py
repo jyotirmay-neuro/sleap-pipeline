@@ -11,9 +11,10 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from sleap_pipeline.coord_transform import CoordTransform
+from sleap_pipeline.custom_metrics import CustomMetricsEngine, CustomPlotGenerator
 from sleap_pipeline.io_utils import save_csvs
 from sleap_pipeline.metrics import MetricsCalculator
-from sleap_pipeline.plots import PlotGenerator
+from sleap_pipeline.plots import PlotGenerator, PlotStyle
 from sleap_pipeline.utils import extract_arena_frame
 
 
@@ -54,7 +55,19 @@ def run(tracks: np.ndarray, node_names: List[str],
     (perframe_df, rolling_df, cumulative_df, summary_df,
      interanimal_df, zone_trans_df) = mc.compute(tracks)
 
-    # Save CSVs
+    # Custom metrics (user-defined formulas from config)
+    cm_cfg = cfg.get("custom_metrics", {})
+    cm_engine = CustomMetricsEngine(cm_cfg)
+    if cm_engine.has_definitions:
+        errors = cm_engine.validate_config()
+        for err in errors:
+            logging.error(f"Custom metrics config error: {err}")
+        logging.info("Computing custom metrics...")
+        perframe_df = cm_engine.compute_perframe(perframe_df)
+        summary_df = cm_engine.compute_summary(summary_df)
+        interanimal_df = cm_engine.compute_interanimal(interanimal_df)
+
+    # Save CSVs (includes any custom metric columns)
     save_csvs(output_dir, perframe_df, rolling_df, cumulative_df,
               summary_df, interanimal_df, zone_trans_df, suffix=suffix)
 
@@ -80,6 +93,21 @@ def run(tracks: np.ndarray, node_names: List[str],
         node_names=node_names, fps=fps, transform=transform,
         arena_frame=arena_frame, suffix=suffix)
     pg.generate_all(tracks, perframe_df, interanimal_df=interanimal_df)
+
+    # Custom plots
+    if cm_engine.has_plots:
+        custom_dir = output_dir / "plots" / "custom"
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        track_colours = cfg.get("colours", {}).get("tracks", [])
+        style = PlotStyle.from_config(cfg)
+        cpg = CustomPlotGenerator(
+            cm_engine.plot_defs, style, custom_dir,
+            track_colours, suffix=suffix)
+        cpg.generate_all({
+            "perframe": perframe_df,
+            "summary": summary_df,
+            "interanimal": interanimal_df,
+        })
 
     logging.info(f"Step 8 complete: metrics + plots saved{suffix}")
     return {

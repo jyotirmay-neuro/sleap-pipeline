@@ -68,6 +68,7 @@ def make_output_dirs(base: Path) -> dict:
         "ethogram": base / "plots" / "ethogram",
         "velocity": base / "plots" / "velocity",
         "interanimal": base / "plots" / "interanimal",
+        "custom": base / "plots" / "custom",
         "config": base / "config",
         "logs": base / "logs",
         "sleap_predictions": base / "sleap_predictions",

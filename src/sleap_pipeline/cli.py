@@ -84,6 +84,10 @@ def main(argv=None) -> int:
     if args.to_step:
         to_step = args.to_step
 
+    # --list-variables
+    if args.list_variables:
+        return _list_variables(output_dir, cfg)
+
     # --validate
     if args.validate:
         return _validate(state, from_step, to_step)
@@ -419,6 +423,42 @@ def _find_first_video(video_folder: Path) -> Path:
         f"No video files found in {video_folder}")
 
 
+def _list_variables(output_dir: Path, cfg: dict) -> int:
+    """Print available metric columns for custom formula authoring."""
+    import pandas as pd
+    scopes = {
+        "perframe": "metrics_perframe.csv",
+        "summary": "session_summary.csv",
+        "interanimal": "interanimal_metrics.csv",
+    }
+    data_dir = output_dir / "data"
+    found_any = False
+    for scope, filename in scopes.items():
+        csv_path = data_dir / filename
+        if csv_path.exists():
+            cols = pd.read_csv(csv_path, nrows=0).columns.tolist()
+            found_any = True
+            print(f"\n── {scope} ({filename}) ── {len(cols)} columns")
+            for c in sorted(cols):
+                print(f"  {c}")
+        else:
+            print(f"\n── {scope} ── (not yet computed, run Step 8 first)")
+
+    # Show any custom metrics already in config
+    cm = cfg.get("custom_metrics", {})
+    custom_count = sum(len(cm.get(s, [])) for s in ("perframe", "summary", "interanimal"))
+    if custom_count:
+        print(f"\n── custom metrics defined in config ── {custom_count} total")
+        for scope in ("perframe", "summary", "interanimal"):
+            for d in cm.get(scope, []):
+                print(f"  [{scope}] {d.get('name', '?')}: {d.get('formula', '?')}")
+
+    if not found_any:
+        print("\nHint: run Step 8 first to generate metrics CSVs, "
+              "then re-run --list-variables.")
+    return 0
+
+
 def _validate(state, from_step, to_step) -> int:
     """Check prerequisites for the requested step range."""
     all_ok = True
@@ -476,6 +516,8 @@ def _parse_args(argv=None):
                    help="Show step status and exit")
     p.add_argument("--validate", action="store_true",
                    help="Check prerequisites without running")
+    p.add_argument("--list-variables", action="store_true",
+                   help="List available metric columns for custom formulas")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
