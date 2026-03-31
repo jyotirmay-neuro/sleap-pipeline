@@ -15,6 +15,8 @@ Options::
     --init-config     Copy default config to current directory
     --list-steps      Show all steps and current status
     --validate        Check prerequisites without running
+    --check-deps      Check all dependency status and exit
+    --build-ext       Build optional Cython extensions
 """
 
 import argparse
@@ -37,6 +39,14 @@ def main(argv=None) -> int:
     # --init-config: copy default config and exit
     if args.init_config:
         return _init_config()
+
+    # --check-deps: show dependency status and exit
+    if args.check_deps:
+        return _check_deps()
+
+    # --build-ext: build Cython extensions and exit
+    if args.build_ext:
+        return _build_ext()
 
     if not args.main_dir or not args.video_folder:
         print("Error: main_dir and video_folder are required.\n"
@@ -518,9 +528,103 @@ def _parse_args(argv=None):
                    help="Check prerequisites without running")
     p.add_argument("--list-variables", action="store_true",
                    help="List available metric columns for custom formulas")
+    p.add_argument("--check-deps", action="store_true",
+                   help="Check dependency status and exit")
+    p.add_argument("--build-ext", action="store_true",
+                   help="Build optional Cython acceleration extensions")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
+
+
+def _check_deps() -> int:
+    """Check and report status of all dependencies."""
+
+    def _check(name, import_fn, extra_info=None):
+        try:
+            ver = import_fn()
+            print(f"  [OK] {name}: {ver}")
+            return True
+        except Exception as e:
+            hint = f" -- {extra_info}" if extra_info else ""
+            print(f"  [!!] {name}: NOT FOUND{hint}")
+            return False
+
+    print(f"\nsleap-pipeline v{__version__} -- Dependency Status\n")
+
+    # Core Python packages
+    print("Core packages:")
+    _check("numpy", lambda: __import__("numpy").__version__)
+    _check("scipy", lambda: __import__("scipy").__version__)
+    _check("pandas", lambda: __import__("pandas").__version__)
+    _check("opencv", lambda: __import__("cv2").__version__)
+    _check("h5py", lambda: __import__("h5py").__version__)
+    _check("shapely", lambda: __import__("shapely").__version__)
+    _check("matplotlib", lambda: __import__("matplotlib").__version__)
+
+    # SLEAP I/O
+    print("\nSLEAP:")
+    _check("sleap-io", lambda: __import__("sleap_io").__version__)
+
+    # SLEAP inference CLI
+    print()
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["sleap", "track", "--help"],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            print("  [OK] sleap track CLI: available")
+        else:
+            print("  [!!] sleap track CLI: NOT FOUND")
+            print("       Install with: pip install sleap-nn")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        print("  [!!] sleap track CLI: NOT FOUND")
+        print("       Install with: pip install sleap-nn")
+
+    # Motion detection (internal)
+    print("\nMotion detection:")
+    from sleap_pipeline.argos import _HAS_CYTHON
+    if _HAS_CYTHON:
+        print("  [OK] Cython-accelerated motion detection: available")
+    else:
+        print("  [--] Cython acceleration: not built (using pure Python)")
+        print("       Build with: sleap-pipeline --build-ext")
+
+    # GUI
+    print("\nGUI:")
+    _check("napari", lambda: __import__("napari").__version__,
+           "pip install napari")
+    _check("magicgui", lambda: __import__("magicgui").__version__,
+           "pip install magicgui")
+    _check("PyQt5", lambda: __import__("PyQt5.QtCore").QtCore.PYQT_VERSION_STR,
+           "pip install PyQt5")
+
+    # External tools
+    print("\nExternal tools:")
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            ver_line = result.stdout.split("\n")[0] if result.stdout else "OK"
+            print(f"  [OK] FFmpeg: {ver_line.strip()}")
+        else:
+            print("  [!!] FFmpeg: NOT FOUND")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        print("  [!!] FFmpeg: NOT FOUND")
+        print("       Install from: https://ffmpeg.org/download.html")
+
+    print()
+    return 0
+
+
+def _build_ext() -> int:
+    """Build optional Cython extensions with user prompting."""
+    from sleap_pipeline.argos.build_ext import prompt_and_build
+    success = prompt_and_build()
+    return 0 if success else 1
 
 
 if __name__ == "__main__":

@@ -27,3 +27,7 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Claude Code — local dev context, do not share
+CLAUDE.md
+.claude/commands/
