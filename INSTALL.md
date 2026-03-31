@@ -42,18 +42,10 @@ Install PyTorch with GPU support first, before any other packages. This ensures 
 
 ```bash
 # For CUDA 12.8 (check your nvidia-smi output for CUDA version)
-conda install pytorch torchvision pytorch-cuda=12.8 -c pytorch -c nvidia -y
+pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 ```
 
-If your system has an older CUDA version:
-
-```bash
-# For CUDA 12.4
-conda install pytorch torchvision pytorch-cuda=12.4 -c pytorch -c nvidia -y
-
-# For CUDA 11.8
-conda install pytorch torchvision pytorch-cuda=11.8 -c pytorch -c nvidia -y
-```
+If your system has an older CUDA version: See Instructions at [Pytorch Installation](https://pytorch.org/get-started/locally/).
 
 **Verify** GPU is available to PyTorch:
 
@@ -111,7 +103,7 @@ Use the SLEAP GUI application to label frames and train models:
 sleap-label
 ```
 
-See the [SLEAP documentation](https://sleap.ai/develop/tutorials/tutorial.html) for training tutorials.
+See the [SLEAP documentation](https://docs.sleap.ai/latest/tutorial/overview/) for training tutorials.
 
 ---
 
@@ -120,12 +112,9 @@ See the [SLEAP documentation](https://sleap.ai/develop/tutorials/tutorial.html) 
 Argos provides the motion detection step (Step 3) that dramatically reduces SLEAP processing time. It also provides a review tool for manual track correction.
 
 ```bash
-# Option A: Install from a local clone (recommended for development)
-git clone https://github.com/subhacom/argos.git /path/to/argos
-pip install -e /path/to/argos
-
-# Option B: Install from PyPI (if available)
-pip install argos-tracker
+pip install opencv-contrib-python-headless
+conda install pycocotools -c conda-forge
+pip install argos_toolkit
 ```
 
 **Verify** Argos is installed:
