@@ -28,11 +28,11 @@ You should see your GPU listed with its driver version and CUDA version. If not,
 We use conda to manage Python and resolve the CUDA/PyTorch dependencies cleanly.
 
 ```bash
-conda create -n sleap-pipeline python=3.12 -y
+conda create -n sleap-pipeline python=3.11 -y
 conda activate sleap-pipeline
 ```
 
-**Why Python 3.12?** SLEAP and sleap-nn require Python >= 3.11. Python 3.12 is stable and well-supported. Python 3.13 works but some dependencies may lag behind.
+**Why Python 3.11?** SLEAP and sleap-nn require Python >= 3.11. The pipeline's tools have dependency conflicts that are harder to resolve with Python >=3.12.
 
 ---
 
@@ -112,9 +112,11 @@ See the [SLEAP documentation](https://docs.sleap.ai/latest/tutorial/overview/) f
 Argos provides the motion detection step (Step 3) that dramatically reduces SLEAP processing time. It also provides a review tool for manual track correction.
 
 ```bash
-pip install opencv-contrib-python-headless
+pip uninstall opencv-python opencv-contrib-python -y
+pip install opencv-python-headless opencv-contrib-python-headless --no-cache-dir
+pip install PyQt5
 conda install pycocotools -c conda-forge
-pip install argos_toolkit
+pip install https://github.com/subhacom/argos/archive/master.zip
 ```
 
 **Verify** Argos is installed:
