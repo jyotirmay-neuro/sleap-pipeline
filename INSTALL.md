@@ -1,6 +1,8 @@
 # Installation Guide
 
-This guide walks through setting up a complete environment for the SLEAP Tracking Pipeline, including SLEAP (with GPU support), Argos, and this package. The instructions are written for Windows but apply to Linux/macOS with minor path adjustments.
+This guide walks through setting up a complete environment for the SLEAP Tracking Pipeline. The instructions are written for Windows but apply to Linux/macOS with minor path adjustments.
+
+The pipeline installs into **a single conda environment**. There is no need to create separate environments for different tools — all dependencies are compatible.
 
 ---
 
@@ -9,9 +11,9 @@ This guide walks through setting up a complete environment for the SLEAP Trackin
 Before you begin, ensure you have:
 
 1. **A CUDA-capable NVIDIA GPU** (required for SLEAP inference at reasonable speed)
-2. **NVIDIA drivers** installed and up to date (check with `nvidia-smi`)
-3. **Conda** (Miniconda or Anaconda) -- download from https://docs.conda.io/en/latest/miniconda.html
-4. **Git** -- download from https://git-scm.com/downloads
+2. **NVIDIA drivers** installed and up to date
+3. **Conda** (Miniconda or Anaconda) — https://docs.conda.io/en/latest/miniconda.html
+4. **Git** — https://git-scm.com/downloads
 
 Verify your GPU is detected:
 
@@ -19,131 +21,93 @@ Verify your GPU is detected:
 nvidia-smi
 ```
 
-You should see your GPU listed with its driver version and CUDA version. If not, install or update your NVIDIA drivers first.
+You should see your GPU listed with its driver version and CUDA version. Note the CUDA version — you will need it in Step 2.
 
 ---
 
 ## Step 1: Create a Conda Environment
-
-We use conda to manage Python and resolve the CUDA/PyTorch dependencies cleanly.
 
 ```bash
 conda create -n sleap-pipeline python=3.11 -y
 conda activate sleap-pipeline
 ```
 
-**Why Python 3.11?** SLEAP and sleap-nn require Python >= 3.11. The pipeline's tools have dependency conflicts that are harder to resolve with Python >=3.12.
+> **Why Python 3.11?** SLEAP's neural network backend (`sleap-nn`) requires Python >= 3.11. The pipeline also targets 3.11–3.13.
 
 ---
 
 ## Step 2: Install PyTorch with CUDA
 
-Install PyTorch with GPU support first, before any other packages. This ensures the correct CUDA toolkit is bundled.
+Install PyTorch with GPU support **before** any other packages. This ensures the correct CUDA toolkit is bundled.
 
 ```bash
-# For CUDA 12.8 (check your nvidia-smi output for CUDA version)
-pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# For CUDA 12.8 (most current systems as of 2025)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 ```
 
-If your system has an older CUDA version: See Instructions at [Pytorch Installation](https://pytorch.org/get-started/locally/).
+If your system has a different CUDA version, find the right command at https://pytorch.org/get-started/locally/
 
-**Verify** GPU is available to PyTorch:
+**Verify** GPU is available:
 
 ```bash
-python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}'); print(f'GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"None\"}')"
+python -c "import torch; print(f'CUDA: {torch.cuda.is_available()}, GPU: {torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"None\"}')"
 ```
 
-You should see `CUDA available: True` and your GPU name.
+You should see `CUDA: True` and your GPU name.
 
 ---
 
 ## Step 3: Install SLEAP
 
-SLEAP provides multi-animal pose estimation. We need both `sleap` (the CLI tool for `sleap track`) and `sleap-io` (the Python library for reading/writing `.slp` files).
+SLEAP provides multi-animal pose estimation for Step 4 (neural network inference).
 
 ```bash
-# Install the full SLEAP package with neural network backend
 pip install "sleap[nn]"
 ```
 
-This installs:
-- `sleap` -- the CLI tool (`sleap track`, `sleap label`, etc.)
-- `sleap-io` -- Python API for `.slp` file I/O
-- `sleap-nn` -- neural network inference backend (uses PyTorch)
+This installs the `sleap track` CLI command and the `sleap-nn` inference backend.
 
-**Verify** SLEAP is installed:
+**Verify:**
 
 ```bash
 sleap --version
-python -c "import sleap_io; print(f'sleap-io version: {sleap_io.__version__}')"
+python -c "import sleap_io; print(f'sleap-io: {sleap_io.__version__}')"
 ```
 
-### If you already have trained SLEAP models
+### SLEAP model paths
 
-You need the paths to your trained centroid and instance models. These are directories produced by SLEAP training, typically containing:
+You will need the paths to trained centroid and instance models. These are directories produced by SLEAP training, typically:
 
 ```
 centroid_model/
     training_config.json
-    best_model.h5  (or model weights)
-    ...
+    best_model.h5
 instance_model/
     training_config.json
     best_model.h5
-    ...
 ```
 
-You'll set these paths in `pipeline_config.yaml` later.
-
-### If you need to train models
-
-Use the SLEAP GUI application to label frames and train models:
-
-```bash
-sleap-label
-```
-
-See the [SLEAP documentation](https://docs.sleap.ai/latest/tutorial/overview/) for training tutorials.
+Set these in `pipeline_config.yaml` after installation (Step 6). If you need to train models, use the SLEAP GUI (`sleap-label`) — see the [SLEAP documentation](https://docs.sleap.ai).
 
 ---
 
-## Step 4: Install Argos (Optional but Recommended)
-
-Argos provides the motion detection step (Step 3) that dramatically reduces SLEAP processing time. It also provides a review tool for manual track correction.
-
-```bash
-pip uninstall opencv-python opencv-contrib-python -y
-pip install opencv-python-headless opencv-contrib-python-headless --no-cache-dir
-pip install PyQt5
-conda install pycocotools -c conda-forge
-pip install https://github.com/subhacom/argos/archive/master.zip
-```
-
-**Verify** Argos is installed:
-
-```bash
-python -c "import argos; print('Argos installed OK')"
-python -m argos.capture --help
-```
-
-> **Note:** If Argos is not installed, the pipeline will skip Step 3 (motion detection) and pass the full merged video directly to SLEAP. This works but is significantly slower for long recordings.
-
----
-
-## Step 5: Install the SLEAP Tracking Pipeline
+## Step 4: Install the SLEAP Tracking Pipeline
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-org/sleap-pipeline.git /path/to/sleap-pipeline
+git clone https://github.com/jyotirmay-neuro/sleap-pipeline.git
+cd sleap-pipeline
 
 # Install in editable (development) mode
-cd /path/to/sleap-pipeline
 pip install -e .
 ```
 
-This installs the `sleap-pipeline` command and all remaining Python dependencies (numpy, scipy, pandas, opencv, napari, matplotlib, h5py, etc.).
+This installs the `sleap-pipeline` command and all pipeline dependencies:
+numpy, scipy, pandas, scikit-learn, opencv-contrib-python-headless, sleap-io, h5py, shapely, napari, magicgui, matplotlib, PyQt5, pyyaml, tqdm, nbformat, dask.
 
-**Verify** the pipeline is installed:
+> **Note on motion detection:** The pipeline includes its own motion detection module (derived from [Argos](https://github.com/subhacom/argos)). No separate Argos installation is needed.
+
+**Verify:**
 
 ```bash
 sleap-pipeline --version
@@ -152,78 +116,108 @@ sleap-pipeline --help
 
 ---
 
+## Step 5: (Optional) Build Cython Acceleration
+
+The motion detection step can use a Cython-compiled extension for **~3–5× faster processing**. This requires a C compiler and Cython.
+
+Run the interactive build helper:
+
+```bash
+sleap-pipeline --build-ext
+```
+
+This will:
+1. Check whether Cython and a C compiler are available
+2. If either is missing, tell you exactly what to install and ask whether to continue without it
+3. If both are present, compile the extension in-place
+4. Fall back gracefully to pure-Python if the build fails — with your confirmation
+
+**What you need for the build (Windows):**
+
+```bash
+# Install Cython
+pip install cython
+
+# Install Visual Studio Build Tools (C compiler for Windows)
+# Download from: https://visualstudio.microsoft.com/visual-cpp-build-tools/
+# During install, select "Desktop development with C++"
+```
+
+**What you need for the build (Linux/macOS):**
+
+```bash
+pip install cython
+# Linux:
+sudo apt install gcc  # or equivalent for your distro
+# macOS:
+xcode-select --install
+```
+
+After installing prerequisites, run:
+
+```bash
+sleap-pipeline --build-ext
+```
+
+> **If you skip this step:** The pipeline works identically with pure-Python motion detection, just slower on long recordings. You can always run `--build-ext` later.
+
+---
+
 ## Step 6: Verify the Complete Environment
 
-Run this comprehensive check:
+Use the built-in dependency checker:
 
 ```bash
-python -c "
-import sys
-print(f'Python: {sys.version}')
-
-import torch
-print(f'PyTorch: {torch.__version__}, CUDA: {torch.cuda.is_available()}')
-
-import sleap_io
-print(f'sleap-io: {sleap_io.__version__}')
-
-import cv2
-print(f'OpenCV: {cv2.__version__}')
-
-import napari
-print(f'napari: {napari.__version__}')
-
-import numpy, scipy, pandas, h5py, matplotlib, shapely
-print(f'numpy: {numpy.__version__}')
-print(f'scipy: {scipy.__version__}')
-print(f'pandas: {pandas.__version__}')
-print(f'h5py: {h5py.__version__}')
-print(f'matplotlib: {matplotlib.__version__}')
-print(f'shapely: {shapely.__version__}')
-
-try:
-    import argos
-    print(f'Argos: installed')
-except ImportError:
-    print(f'Argos: NOT installed (Step 3 will use passthrough mode)')
-
-import sleap_pipeline
-print(f'sleap-pipeline: {sleap_pipeline.__version__}')
-
-print()
-print('All checks passed.')
-"
+sleap-pipeline --check-deps
 ```
 
-### Verify Qt5 (not Qt6)
+Expected output:
 
-This is important -- Argos requires PyQt5, and mixing Qt5 and Qt6 causes crashes:
+```
+sleap-pipeline v0.0.3 -- Dependency Status
 
-```bash
-pip list | grep -i qt
+Core packages:
+  [OK] numpy: 2.1.0
+  [OK] scipy: 1.13.0
+  [OK] pandas: 2.2.0
+  [OK] opencv: 4.9.0
+  [OK] h5py: 3.10.0
+  [OK] shapely: 2.0.4
+  [OK] matplotlib: 3.8.0
+
+SLEAP:
+  [OK] sleap-io: 0.6.5
+  [OK] sleap track CLI: available
+
+Motion detection:
+  [OK] Cython-accelerated motion detection: available
+  (or)
+  [--] Cython acceleration: not built (using pure Python)
+       Build with: sleap-pipeline --build-ext
+
+GUI:
+  [OK] napari: 0.5.x
+  [OK] magicgui: 0.8.x
+  [OK] PyQt5: 5.15.x
+
+External tools:
+  [OK] FFmpeg: ffmpeg version 6.1 ...
 ```
 
-You should see **PyQt5** in the list. If you see **PyQt6** or **PySide6**, remove them:
-
-```bash
-pip uninstall PyQt6 PyQt6-Qt6 PyQt6-sip PySide6 -y
-```
+If any `[!!]` entries appear, see [Troubleshooting](#troubleshooting) below.
 
 ### Verify FFmpeg
 
-FFmpeg is used for video merging and labelled video rendering. It's bundled via `imageio-ffmpeg`:
+FFmpeg is used for video merging and labelled video rendering. It is bundled via `imageio-ffmpeg`:
 
 ```bash
 python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
 ```
 
-If this fails, install FFmpeg system-wide and ensure it's on your PATH:
+If this fails, install FFmpeg via conda:
 
 ```bash
-# Windows (via conda)
 conda install ffmpeg -c conda-forge -y
-
-# Or download from https://ffmpeg.org/download.html
 ```
 
 ---
@@ -245,103 +239,138 @@ sleap_inference:
   instance_model: "C:/path/to/your/instance/model"
 
 tracking:
-  max_real_animals: 6    # Number of animals in your experiment
+  max_real_animals: 2    # Number of animals in your experiment
 ```
 
-Other parameters have sensible defaults but may need tuning for your specific experiment. See `pipeline_config.yaml` comments for explanations.
+All other parameters have sensible defaults. See the comments in `pipeline_config.yaml` for explanations of every option.
 
 ---
 
-## Dependency Conflict Resolution
+## Complete Install Summary
 
-This pipeline must coexist with both SLEAP and Argos, which have overlapping but sometimes conflicting dependencies. Here's how conflicts are resolved:
-
-| Dependency | SLEAP needs | Argos needs | Resolution |
-|-----------|------------|------------|------------|
-| **Qt** | QtPy (works with Qt5 or Qt6) | PyQt5 specifically | Pin PyQt5. Remove any Qt6 packages. |
-| **OpenCV** | opencv-python | opencv-contrib-python | Use opencv-contrib-python (superset of opencv-python). |
-| **PyTorch** | Via sleap-nn (torchvision >= 0.20) | Not required | Install via conda before pip packages. |
-| **h5py** | >= 3.8.0 | Not required | Standard pip install. |
-| **Python** | >= 3.11 (sleap-nn) | >= 3.8 | Use Python 3.12. |
-
-### If you encounter import errors
-
-**`ModuleNotFoundError: No module named 'PyQt5'`:**
-
-```bash
-pip install PyQt5
-```
-
-**`ImportError: cannot import name 'xxx' from 'cv2'`:**
-
-```bash
-pip uninstall opencv-python opencv-python-headless -y
-pip install opencv-contrib-python
-```
-
-**`RuntimeError: CUDA out of memory`:**
-
-Reduce `batch_size` in `pipeline_config.yaml`:
-
-```yaml
-sleap_inference:
-  batch_size: 2    # Reduce from 4
-```
-
-**`FileNotFoundError: ffmpeg not found`:**
-
-```bash
-conda install ffmpeg -c conda-forge -y
-# Or: pip install imageio-ffmpeg
-```
-
----
-
-## Recommended Install Order (Summary)
-
-For a completely clean install from scratch:
+For a fresh install from scratch:
 
 ```bash
 # 1. Create environment
-conda create -n sleap-pipeline python=3.12 -y
+conda create -n sleap-pipeline python=3.11 -y
 conda activate sleap-pipeline
 
-# 2. GPU stack first
-conda install pytorch torchvision pytorch-cuda=12.8 -c pytorch -c nvidia -y
+# 2. GPU stack
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
-# 3. SLEAP
+# 3. SLEAP (for Step 4 inference)
 pip install "sleap[nn]"
 
-# 4. Argos (optional)
-pip install -e /path/to/argos
+# 4. This pipeline (installs all remaining deps automatically)
+git clone https://github.com/jyotirmay-neuro/sleap-pipeline.git
+cd sleap-pipeline
+pip install -e .
 
-# 5. This pipeline (installs remaining deps)
-pip install -e /path/to/sleap-pipeline
+# 5. Optional: Cython acceleration for faster motion detection
+pip install cython       # also need a C compiler — see Step 5 above
+sleap-pipeline --build-ext
 
-# 6. Remove any Qt6 that leaked in
-pip uninstall PyQt6 PyQt6-Qt6 PyQt6-sip PySide6 -y 2>/dev/null
+# 6. Verify
+sleap-pipeline --check-deps
 
-# 7. Verify
-sleap-pipeline --version
-python -c "import torch; print(torch.cuda.is_available())"
+# 7. Configure
+sleap-pipeline --init-config
+# edit pipeline_config.yaml
 ```
 
 ---
 
 ## Updating
 
-To update the pipeline to a newer version:
+To update the pipeline:
 
 ```bash
 cd /path/to/sleap-pipeline
 git pull
 pip install -e .
+# Rebuild Cython extension if updated
+sleap-pipeline --build-ext
 ```
 
 To update SLEAP:
 
 ```bash
 pip install --upgrade "sleap[nn]"
+```
+
+---
+
+## Troubleshooting
+
+### `sleap track` not found
+
+```bash
+pip install "sleap[nn]"
+```
+
+Then verify: `sleap --version`
+
+### `ModuleNotFoundError: No module named 'napari'` or `'magicgui'`
+
+```bash
+pip install napari magicgui
+```
+
+### `ModuleNotFoundError: No module named 'PyQt5'`
+
+```bash
+pip install PyQt5
+```
+
+If `PyQt6` or `PySide6` are also installed, they can cause Qt conflicts. Remove them:
+
+```bash
+pip uninstall PyQt6 PyQt6-Qt6 PyQt6-sip PySide6 -y
+```
+
+### `ImportError: cannot import name 'xxx' from 'cv2'`
+
+Ensure only the headless contrib variant is installed:
+
+```bash
+pip uninstall opencv-python opencv-python-headless opencv-contrib-python -y
+pip install opencv-contrib-python-headless
+```
+
+### `RuntimeError: CUDA out of memory`
+
+Reduce `batch_size` in `pipeline_config.yaml`:
+
+```yaml
+sleap_inference:
+  batch_size: 2    # Reduce from default of 4
+```
+
+### `FileNotFoundError: ffmpeg not found`
+
+```bash
+conda install ffmpeg -c conda-forge -y
+```
+
+### Motion detection is slow (no Cython)
+
+Run the build helper and follow its prompts:
+
+```bash
+sleap-pipeline --build-ext
+```
+
+If it reports missing prerequisites, install them and run again.
+
+### Cython build fails on Windows
+
+Ensure Visual Studio Build Tools are installed with the **"Desktop development with C++"** workload:
+https://visualstudio.microsoft.com/visual-cpp-build-tools/
+
+Then reopen your terminal (so compiler is on PATH) and run:
+
+```bash
+sleap-pipeline --build-ext
 ```
 
 ---
