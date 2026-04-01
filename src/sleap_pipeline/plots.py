@@ -151,7 +151,11 @@ class PlotGenerator:
     def _add_bg(self, ax):
         if self.arena_frame is None:
             return
-        h, w = self.arena_frame.shape[:2]
+        # Always use display dimensions for extent so the background aligns
+        # with the axis limits set by _setup_std(), regardless of any
+        # rounding differences in the actual frame shape.
+        w = self.transform.display_width
+        h = self.transform.display_height
         ax.imshow(self.arena_frame, extent=[0, w, h, 0],
                   aspect="auto", alpha=self.style.background_frame_alpha,
                   zorder=0)
@@ -308,7 +312,7 @@ class PlotGenerator:
         bin_sz = 10
         fps = self.fps
 
-        def _plot(positions, nm):
+        def _plot(positions, nm, with_bg=False):
             valid = positions[~np.isnan(positions[:, 0])]
             if len(valid) < 10:
                 return
@@ -323,9 +327,13 @@ class PlotGenerator:
             vmax = max(vmax, 1e-6)
             fig, ax = self._fig()
             ax.set_facecolor("white")
+            if with_bg:
+                self._add_bg(ax)
+            hm_alpha = 0.7 if with_bg else 1.0
             im = ax.imshow(
                 hm_min.T, origin="upper", cmap="YlOrRd",
-                vmin=0, vmax=vmax, extent=[0, w, h, 0], aspect="equal")
+                vmin=0, vmax=vmax, extent=[0, w, h, 0], aspect="equal",
+                alpha=hm_alpha, zorder=1)
             fig.colorbar(im, ax=ax, fraction=0.03, pad=0.04,
                          label="Time spent (min)")
             self._annot(ax)
@@ -334,13 +342,17 @@ class PlotGenerator:
 
         for t in range(tracks.shape[1]):
             xd, yd = self._xy(tracks, t)
-            _plot(np.column_stack([xd, yd]), f"track{t}_heatmap")
+            pos = np.column_stack([xd, yd])
+            _plot(pos, f"track{t}_heatmap")
+            _plot(pos, f"track{t}_heatmap_bg", with_bg=True)
 
         all_pos = []
         for t in range(tracks.shape[1]):
             xd, yd = self._xy(tracks, t)
             all_pos.append(np.column_stack([xd, yd]))
-        _plot(np.vstack(all_pos), "all_heatmap")
+        combined = np.vstack(all_pos)
+        _plot(combined, "all_heatmap")
+        _plot(combined, "all_heatmap_bg", with_bg=True)
 
     # 6. Temporal scatter
     def _temporal_scatter(self, tracks):
@@ -493,7 +505,292 @@ class PlotGenerator:
             ax.legend(fontsize=self.style.font_size_legend)
             self._save(fig, "velocity", f"track{t}_velocity")
 
-    # 9. Inter-animal plots
+    # 9. Velocity overlay (all tracks + mean)
+    def _velocity_overlay(self, metrics_df):
+        if metrics_df.empty:
+            return
+        fvt = self.pcfg.get("metrics", {}).get("freeze_vel_thresh", 1.0)
+        track_ids = sorted(metrics_df["track_id"].unique())
+
+        fig, ax = plt.subplots(figsize=(7.0, 3.0))
+        for t in track_ids:
+            sub = metrics_df[metrics_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            vel = sub["velocity_px_s"].values
+            n_pts = len(time_min)
+            step = max(1, n_pts // 50_000)
+            ax.plot(time_min[::step], vel[::step], color=self._tc(t),
+                    lw=0.5, alpha=0.6, label=f"Track {t}")
+
+        # Mean velocity across all tracks per frame
+        grp = (metrics_df.groupby("frame")["velocity_px_s"]
+               .mean().reset_index())
+        grp["time_min"] = grp["frame"] / self.fps / 60.0
+        grp = grp.sort_values("time_min")
+        n_pts = len(grp)
+        step = max(1, n_pts // 50_000)
+        ax.plot(grp["time_min"].values[::step],
+                grp["velocity_px_s"].values[::step],
+                color="black", lw=1.2, alpha=0.9, label="Mean")
+
+        ax.axhline(fvt, color="red", ls="--", lw=1,
+                   label=f"freeze thresh ({fvt} px/s)")
+        ax.set_xlabel("Time (min)")
+        ax.set_ylabel("Velocity (px/s)")
+        if not grp.empty:
+            ax.set_xlim(grp["time_min"].min(), grp["time_min"].max())
+        ax.legend(fontsize=self.style.font_size_legend, loc="upper right")
+        self._save(fig, "velocity", "velocity_overlay")
+
+    # 10. Rolling metric plots
+    def _rolling_plots(self, rolling_df):
+        if rolling_df.empty:
+            return
+        track_ids = sorted(rolling_df["track_id"].unique())
+        fvt = self.pcfg.get("metrics", {}).get("freeze_vel_thresh", 1.0)
+
+        def _time_axis(ax, time_min):
+            if len(time_min) == 0:
+                return
+            ax.set_xlim(time_min.min(), time_min.max())
+            t_range = time_min.max() - time_min.min()
+            tick_step = 10 if t_range <= 60 else (30 if t_range <= 180 else 60)
+            ax.set_xticks(np.arange(
+                int(time_min.min() // tick_step) * tick_step,
+                time_min.max() + tick_step, tick_step))
+            ax.set_xlabel("Time (min)")
+
+        # Per-track rolling velocity
+        for t in track_ids:
+            sub = rolling_df[rolling_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            fig, ax = plt.subplots(figsize=(7.0, 2.5))
+            ax.plot(time_min, sub["avg_vel"].values, color="black", lw=0.7)
+            ax.axhline(fvt, color="red", ls="--", lw=1,
+                       label=f"freeze thresh ({fvt} px/s)")
+            ax.set_ylabel("Rolling avg velocity (px/s)")
+            _time_axis(ax, time_min)
+            ax.legend(fontsize=self.style.font_size_legend)
+            self._save(fig, "rolling", f"track{t}_rolling_velocity")
+
+        # Per-track rolling freeze fraction
+        for t in track_ids:
+            sub = rolling_df[rolling_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            fig, ax = plt.subplots(figsize=(7.0, 2.5))
+            ax.fill_between(time_min, sub["avg_freeze"].values,
+                            color="steelblue", alpha=0.4)
+            ax.plot(time_min, sub["avg_freeze"].values,
+                    color="steelblue", lw=0.7)
+            ax.set_ylabel("Rolling freeze fraction")
+            ax.set_ylim(0, 1)
+            _time_axis(ax, time_min)
+            self._save(fig, "rolling", f"track{t}_rolling_freeze")
+
+        # Overlay rolling velocity (all tracks + mean)
+        fig, ax = plt.subplots(figsize=(7.0, 3.0))
+        all_time = []
+        for t in track_ids:
+            sub = rolling_df[rolling_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            ax.plot(time_min, sub["avg_vel"].values, color=self._tc(t),
+                    lw=0.7, alpha=0.6, label=f"Track {t}")
+            all_time.append(time_min)
+        grp = (rolling_df.groupby("frame")["avg_vel"]
+               .mean().reset_index())
+        grp_time = rolling_df.groupby("frame")["time_sec"].first()
+        grp = grp.join(grp_time, on="frame")
+        grp["time_min"] = grp["time_sec"] / 60.0
+        grp = grp.sort_values("time_min")
+        ax.plot(grp["time_min"].values, grp["avg_vel"].values,
+                color="black", lw=1.2, label="Mean")
+        ax.axhline(fvt, color="red", ls="--", lw=1)
+        ax.set_ylabel("Rolling avg velocity (px/s)")
+        if len(all_time) > 0:
+            cat = np.concatenate(all_time)
+            _time_axis(ax, cat)
+        ax.legend(fontsize=self.style.font_size_legend, loc="upper right")
+        self._save(fig, "rolling", "rolling_velocity_overlay")
+
+        # Overlay rolling freeze (all tracks + mean)
+        fig, ax = plt.subplots(figsize=(7.0, 3.0))
+        for t in track_ids:
+            sub = rolling_df[rolling_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            ax.plot(time_min, sub["avg_freeze"].values, color=self._tc(t),
+                    lw=0.7, alpha=0.6, label=f"Track {t}")
+        grp2 = (rolling_df.groupby("frame")["avg_freeze"]
+                .mean().reset_index())
+        grp2_time = rolling_df.groupby("frame")["time_sec"].first()
+        grp2 = grp2.join(grp2_time, on="frame")
+        grp2["time_min"] = grp2["time_sec"] / 60.0
+        grp2 = grp2.sort_values("time_min")
+        ax.plot(grp2["time_min"].values, grp2["avg_freeze"].values,
+                color="black", lw=1.2, label="Mean")
+        ax.set_ylabel("Rolling freeze fraction")
+        ax.set_ylim(0, 1)
+        if len(all_time) > 0:
+            _time_axis(ax, np.concatenate(all_time))
+        ax.legend(fontsize=self.style.font_size_legend, loc="upper right")
+        self._save(fig, "rolling", "rolling_freeze_overlay")
+
+        # Per-track rolling angular velocity
+        if "avg_ang_vel" in rolling_df.columns:
+            for t in track_ids:
+                sub = rolling_df[rolling_df["track_id"] == t].sort_values(
+                    "time_sec")
+                time_min = sub["time_sec"].values / 60.0
+                fig, ax = plt.subplots(figsize=(7.0, 2.5))
+                ax.plot(time_min, sub["avg_ang_vel"].values,
+                        color="black", lw=0.7)
+                ax.set_ylabel("Rolling avg angular vel (deg/s)")
+                _time_axis(ax, time_min)
+                self._save(fig, "rolling", f"track{t}_rolling_angular_vel")
+
+    # 11. Cumulative metric plots
+    def _cumulative_plots(self, cumulative_df):
+        if cumulative_df.empty:
+            return
+        track_ids = sorted(cumulative_df["track_id"].unique())
+
+        def _time_axis(ax, time_min):
+            if len(time_min) == 0:
+                return
+            ax.set_xlim(time_min.min(), time_min.max())
+            t_range = time_min.max() - time_min.min()
+            tick_step = 10 if t_range <= 60 else (30 if t_range <= 180 else 60)
+            ax.set_xticks(np.arange(
+                int(time_min.min() // tick_step) * tick_step,
+                time_min.max() + tick_step, tick_step))
+            ax.set_xlabel("Time (min)")
+
+        # --- Cumulative distance ---
+        # Per-track
+        for t in track_ids:
+            sub = cumulative_df[cumulative_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            fig, ax = plt.subplots(figsize=(7.0, 2.5))
+            ax.plot(time_min, sub["cum_distance_px"].values,
+                    color=self._tc(t), lw=1.0)
+            ax.set_ylabel("Cumulative distance (px)")
+            _time_axis(ax, time_min)
+            self._save(fig, "cumulative", f"track{t}_cum_distance")
+
+        # Overlay
+        fig, ax = plt.subplots(figsize=(7.0, 3.0))
+        all_time = []
+        for t in track_ids:
+            sub = cumulative_df[cumulative_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            ax.plot(time_min, sub["cum_distance_px"].values,
+                    color=self._tc(t), lw=1.0, label=f"Track {t}")
+            all_time.append(time_min)
+        ax.set_ylabel("Cumulative distance (px)")
+        if all_time:
+            _time_axis(ax, np.concatenate(all_time))
+        ax.legend(fontsize=self.style.font_size_legend, loc="upper left")
+        self._save(fig, "cumulative", "cum_distance_overlay")
+
+        # --- Cumulative freeze time ---
+        # Per-track
+        for t in track_ids:
+            sub = cumulative_df[cumulative_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            fig, ax = plt.subplots(figsize=(7.0, 2.5))
+            ax.plot(time_min, sub["cum_freeze_time_s"].values / 60.0,
+                    color="steelblue", lw=1.0)
+            ax.set_ylabel("Cumulative freeze time (min)")
+            _time_axis(ax, time_min)
+            self._save(fig, "cumulative", f"track{t}_cum_freeze")
+
+        # Overlay
+        fig, ax = plt.subplots(figsize=(7.0, 3.0))
+        for t in track_ids:
+            sub = cumulative_df[cumulative_df["track_id"] == t].sort_values(
+                "time_sec")
+            time_min = sub["time_sec"].values / 60.0
+            ax.plot(time_min, sub["cum_freeze_time_s"].values / 60.0,
+                    color=self._tc(t), lw=1.0, label=f"Track {t}")
+        ax.set_ylabel("Cumulative freeze time (min)")
+        if all_time:
+            _time_axis(ax, np.concatenate(all_time))
+        ax.legend(fontsize=self.style.font_size_legend, loc="upper left")
+        self._save(fig, "cumulative", "cum_freeze_overlay")
+
+        # --- Cumulative zone time (one plot per zone) ---
+        zone_cols = [c for c in cumulative_df.columns
+                     if c.startswith("cum_time_") and c.endswith("_s")]
+        for zcol in zone_cols:
+            zname = zcol.replace("cum_time_", "").replace("_s", "")
+            # Per-track
+            for t in track_ids:
+                sub = cumulative_df[
+                    cumulative_df["track_id"] == t].sort_values("time_sec")
+                time_min = sub["time_sec"].values / 60.0
+                fig, ax = plt.subplots(figsize=(7.0, 2.5))
+                ax.plot(time_min, sub[zcol].values / 60.0,
+                        color=self._tc(t), lw=1.0)
+                ax.set_ylabel(f"Cumulative time in {zname} (min)")
+                _time_axis(ax, time_min)
+                self._save(fig, "cumulative",
+                           f"track{t}_cum_zone_{zname}")
+
+            # Overlay
+            fig, ax = plt.subplots(figsize=(7.0, 3.0))
+            for t in track_ids:
+                sub = cumulative_df[
+                    cumulative_df["track_id"] == t].sort_values("time_sec")
+                time_min = sub["time_sec"].values / 60.0
+                ax.plot(time_min, sub[zcol].values / 60.0,
+                        color=self._tc(t), lw=1.0, label=f"Track {t}")
+            ax.set_ylabel(f"Cumulative time in {zname} (min)")
+            if all_time:
+                _time_axis(ax, np.concatenate(all_time))
+            ax.legend(fontsize=self.style.font_size_legend, loc="upper left")
+            self._save(fig, "cumulative", f"cum_zone_{zname}_overlay")
+
+        # --- Cumulative interaction time (one plot per object) ---
+        int_cols = [c for c in cumulative_df.columns
+                    if c.startswith("cum_interaction_") and c.endswith("_s")]
+        for icol in int_cols:
+            oname = icol.replace("cum_interaction_", "").replace("_s", "")
+            # Per-track
+            for t in track_ids:
+                sub = cumulative_df[
+                    cumulative_df["track_id"] == t].sort_values("time_sec")
+                time_min = sub["time_sec"].values / 60.0
+                fig, ax = plt.subplots(figsize=(7.0, 2.5))
+                ax.plot(time_min, sub[icol].values / 60.0,
+                        color=self._tc(t), lw=1.0)
+                ax.set_ylabel(f"Cumulative interaction {oname} (min)")
+                _time_axis(ax, time_min)
+                self._save(fig, "cumulative",
+                           f"track{t}_cum_interaction_{oname}")
+
+            # Overlay
+            fig, ax = plt.subplots(figsize=(7.0, 3.0))
+            for t in track_ids:
+                sub = cumulative_df[
+                    cumulative_df["track_id"] == t].sort_values("time_sec")
+                time_min = sub["time_sec"].values / 60.0
+                ax.plot(time_min, sub[icol].values / 60.0,
+                        color=self._tc(t), lw=1.0, label=f"Track {t}")
+            ax.set_ylabel(f"Cumulative interaction {oname} (min)")
+            if all_time:
+                _time_axis(ax, np.concatenate(all_time))
+            ax.legend(fontsize=self.style.font_size_legend, loc="upper left")
+            self._save(fig, "cumulative",
+                       f"cum_interaction_{oname}_overlay")
+
+    # 12. Inter-animal plots
     def _interanimal_plots(self, ia_df: pd.DataFrame) -> None:
         if ia_df.empty:
             return
@@ -638,7 +935,8 @@ class PlotGenerator:
                 ax.set_xlabel("Time (min)")
                 self._save(fig, "interanimal", "trail_similarity_heatmap")
 
-    def generate_all(self, tracks, metrics_df, interanimal_df=None):
+    def generate_all(self, tracks, metrics_df, interanimal_df=None,
+                      rolling_df=None, cumulative_df=None):
         jobs = [
             ("trajectory plots", lambda: self._trajectory_plots(tracks)),
             ("gradient trajectory plots",
@@ -650,7 +948,17 @@ class PlotGenerator:
             ("ethogram", lambda: self._ethogram(metrics_df)),
             ("velocity profiles",
              lambda: self._velocity_profiles(metrics_df)),
+            ("velocity overlay",
+             lambda: self._velocity_overlay(metrics_df)),
         ]
+        if rolling_df is not None and not rolling_df.empty:
+            jobs.append(
+                ("rolling plots",
+                 lambda: self._rolling_plots(rolling_df)))
+        if cumulative_df is not None and not cumulative_df.empty:
+            jobs.append(
+                ("cumulative plots",
+                 lambda: self._cumulative_plots(cumulative_df)))
         if interanimal_df is not None and not interanimal_df.empty:
             jobs.append(
                 ("interanimal plots",

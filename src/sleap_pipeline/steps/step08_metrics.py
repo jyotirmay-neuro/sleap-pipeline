@@ -83,6 +83,8 @@ def run(tracks: np.ndarray, node_names: List[str],
         "heatmaps": output_dir / "plots" / "heatmaps",
         "ethogram": output_dir / "plots" / "ethogram",
         "velocity": output_dir / "plots" / "velocity",
+        "rolling": output_dir / "plots" / "rolling",
+        "cumulative": output_dir / "plots" / "cumulative",
         "interanimal": output_dir / "plots" / "interanimal",
     }
     for d in dirs.values():
@@ -92,7 +94,8 @@ def run(tracks: np.ndarray, node_names: List[str],
         dirs=dirs, analysis_cfg=analysis_cfg, pipeline_cfg=cfg,
         node_names=node_names, fps=fps, transform=transform,
         arena_frame=arena_frame, suffix=suffix)
-    pg.generate_all(tracks, perframe_df, interanimal_df=interanimal_df)
+    pg.generate_all(tracks, perframe_df, interanimal_df=interanimal_df,
+                    rolling_df=rolling_df, cumulative_df=cumulative_df)
 
     # Custom plots
     if cm_engine.has_plots:
