@@ -174,7 +174,7 @@ sleap-pipeline --check-deps
 Expected output:
 
 ```
-sleap-pipeline v0.0.3 -- Dependency Status
+sleap-pipeline v0.0.1 -- Dependency Status
 
 Core packages:
   [OK] numpy: 2.1.0

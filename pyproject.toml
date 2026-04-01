@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sleap-tracking-pipeline"
-version = "0.0.3"
+version = "0.0.1"
 description = "End-to-end pipeline for multi-animal tracking with SLEAP"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.10,<3.14"
 license = {text = "MIT"}
 
 dependencies = [
@@ -41,6 +41,8 @@ dependencies = [
     # Config & CLI
     "pyyaml",
     "tqdm",
+    "rich>=13.0",
+    "textual>=3.0",
 
     # Notebook generation
     "nbformat",

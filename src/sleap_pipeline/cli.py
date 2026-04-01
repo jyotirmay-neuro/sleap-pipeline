@@ -5,6 +5,12 @@ Usage::
     sleap-pipeline <main_dir> <video_folder> [OPTIONS]
     python -m sleap_pipeline <main_dir> <video_folder> [OPTIONS]
 
+Modes::
+
+    Interactive (TUI):  sleap-pipeline <main_dir> <video_folder>
+    Direct (headless):  sleap-pipeline <main_dir> <video_folder> --step N
+    Utility:            sleap-pipeline --check-deps / --init-config / --build-ext
+
 Options::
 
     --step N          Run only step N (1-11)
@@ -17,6 +23,7 @@ Options::
     --validate        Check prerequisites without running
     --check-deps      Check all dependency status and exit
     --build-ext       Build optional Cython extensions
+    --no-tui          Force direct mode even without execution flags
 """
 
 import argparse
@@ -24,6 +31,7 @@ import json
 import logging
 import shutil
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -102,37 +110,65 @@ def main(argv=None) -> int:
     if args.validate:
         return _validate(state, from_step, to_step)
 
+    # Decide mode: TUI (interactive) vs direct (headless)
+    has_exec_flags = args.step or args.from_step or args.to_step or args.force
+    use_tui = not has_exec_flags and not args.no_tui
+
+    if use_tui:
+        return _launch_tui(
+            main_dir, video_folder, video_folder_name,
+            output_dir, dirs, cfg, state)
+
+    # Direct mode — run with rich-styled output
+    from sleap_pipeline.terminal_ui import pipeline_banner
+    pipeline_banner(__version__, video_folder_name, output_dir,
+                    from_step, to_step)
     logging.info(f"sleap-pipeline v{__version__}")
     logging.info(f"Session: {video_folder_name}")
     logging.info(f"Output:  {output_dir}")
     logging.info(f"Steps:   {from_step} -> {to_step}")
 
-    # Run pipeline
     return _run_pipeline(
         state, cfg, main_dir, video_folder, output_dir, dirs,
         from_step, to_step, args.force)
 
 
+def _launch_tui(main_dir, video_folder, video_folder_name,
+                output_dir, dirs, cfg, state) -> int:
+    """Launch the interactive Textual TUI."""
+    from sleap_pipeline.tui.app import PipelineApp
+
+    app = PipelineApp(
+        main_dir=main_dir,
+        video_folder=video_folder,
+        video_folder_name=video_folder_name,
+        output_dir=output_dir,
+        dirs=dirs,
+        cfg=cfg,
+        state=state,
+    )
+    app.run()
+    return 0
+
+
 def _run_pipeline(state, cfg, main_dir, video_folder, output_dir, dirs,
                   from_step, to_step, force) -> int:
-    """Execute pipeline steps in sequence."""
+    """Execute pipeline steps in sequence (direct / headless mode)."""
+    from sleap_pipeline.terminal_ui import (
+        step_start_panel, step_complete_panel, step_skip_panel,
+        step_fail_panel, pipeline_finished_panel,
+    )
 
-    # Shared state between steps
     ctx = _PipelineContext(
         cfg=cfg, main_dir=main_dir, video_folder=video_folder,
         output_dir=output_dir, dirs=dirs)
-
-    step_funcs = {
-        1: _step01, 2: _step02, 3: _step03, 4: _step04,
-        5: _step05, 6: _step06, 7: _step07, 8: _step08,
-        9: _step09, 10: _step10, 11: _step11,
-    }
 
     for step_num in range(from_step, to_step + 1):
         step_name = STEP_NAMES[step_num - 1]
         status = state.get_status(step_name)
 
         if status == "complete" and not force:
+            step_skip_panel(step_num)
             logging.info(f"Step {step_num}: {step_name} — already complete, skipping")
             continue
 
@@ -144,24 +180,36 @@ def _run_pipeline(state, cfg, main_dir, video_folder, output_dir, dirs,
                 f"{', '.join(missing)}")
             return 1
 
-        logging.info(f"{'='*60}")
-        logging.info(f"Step {step_num}: {step_name}")
-        logging.info(f"{'='*60}")
-
+        step_start_panel(step_num, step_name)
         state.mark_running(step_name)
+        t0 = time.time()
+
         try:
-            outputs = step_funcs[step_num](ctx, state)
+            outputs = run_step(ctx, state, step_num)
+            elapsed = time.time() - t0
             state.mark_complete(step_name, outputs=outputs)
-            logging.info(f"Step {step_num}: complete")
+            step_complete_panel(step_num, elapsed)
         except Exception as exc:
+            elapsed = time.time() - t0
             state.mark_failed(step_name, str(exc))
-            logging.error(f"Step {step_num} FAILED: {exc}")
+            step_fail_panel(step_num, str(exc), elapsed)
             logging.error(traceback.format_exc())
             return 1
 
-    logging.info("Pipeline finished successfully.")
+    pipeline_finished_panel()
     state.print_status()
     return 0
+
+
+# ── Step dispatcher (shared by TUI and direct mode) ────────────────────────
+
+STEP_FUNCS = {}  # populated below after step function definitions
+
+
+def run_step(ctx: "_PipelineContext", state: PipelineState,
+             step_num: int, **kwargs) -> list:
+    """Run a single pipeline step. Used by both TUI and direct mode."""
+    return STEP_FUNCS[step_num](ctx, state, **kwargs)
 
 
 class _PipelineContext:
@@ -265,7 +313,7 @@ class _PipelineContext:
 
 # ── Step implementations ────────────────────────────────────────────────────
 
-def _step01(ctx: _PipelineContext, state: PipelineState):
+def _step01(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step01_roi_selection
     first_vid = _find_first_video(ctx.video_folder)
     cfg_path = step01_roi_selection.run(
@@ -275,7 +323,7 @@ def _step01(ctx: _PipelineContext, state: PipelineState):
     return [str(cfg_path)]
 
 
-def _step02(ctx: _PipelineContext, state: PipelineState):
+def _step02(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step02_merge_crop
     ctx._load_analysis_config()
     crop = (ctx.analysis_config or {}).get("crop_region")
@@ -286,7 +334,7 @@ def _step02(ctx: _PipelineContext, state: PipelineState):
     return [str(merged)]
 
 
-def _step03(ctx: _PipelineContext, state: PipelineState):
+def _step03(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step03_motion_detect
     ctx._find_merged_video()
     if ctx.merged_video is None:
@@ -298,18 +346,20 @@ def _step03(ctx: _PipelineContext, state: PipelineState):
     return [str(p) for p in chunks]
 
 
-def _step04(ctx: _PipelineContext, state: PipelineState):
+def _step04(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step04_sleap_inference
     ctx._find_chunk_videos()
     if not ctx.chunk_videos:
         raise RuntimeError("No chunk videos found. Run Step 3 first.")
+    progress_callback = kw.get("progress_callback")
     slps = step04_sleap_inference.run(
-        ctx.chunk_videos, ctx.output_dir, ctx.cfg)
+        ctx.chunk_videos, ctx.output_dir, ctx.cfg,
+        progress_callback=progress_callback)
     ctx.slp_files = slps
     return [str(p) for p in slps]
 
 
-def _step05(ctx: _PipelineContext, state: PipelineState):
+def _step05(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step05_sleap_to_argos
     ctx._find_slp_files()
     if not ctx.slp_files:
@@ -319,7 +369,7 @@ def _step05(ctx: _PipelineContext, state: PipelineState):
     return [str(p) for p in csvs]
 
 
-def _step06(ctx: _PipelineContext, state: PipelineState):
+def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step06_stitch_merge
     ctx._find_slp_files()
     if not ctx.slp_files:
@@ -331,7 +381,7 @@ def _step06(ctx: _PipelineContext, state: PipelineState):
     return [str(h5)]
 
 
-def _step07(ctx: _PipelineContext, state: PipelineState):
+def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step07_reconstruct
     ctx._load_shortened_tracks()
     ctx._load_frame_remap()
@@ -349,7 +399,7 @@ def _step07(ctx: _PipelineContext, state: PipelineState):
     return [str(h5)]
 
 
-def _step08(ctx: _PipelineContext, state: PipelineState):
+def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step08_metrics
     ctx._load_full_tracks()
     ctx._load_shortened_tracks()
@@ -369,7 +419,7 @@ def _step08(ctx: _PipelineContext, state: PipelineState):
     return ["metrics + plots"]
 
 
-def _step09(ctx: _PipelineContext, state: PipelineState):
+def _step09(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step09_visualization
     ctx._load_shortened_tracks()
     ctx._find_chunk_videos()
@@ -385,7 +435,6 @@ def _step09(ctx: _PipelineContext, state: PipelineState):
     ctx.shortened_tracks = corrected
 
     if changes_made:
-        # Reset cached full tracks so downstream steps use fresh data
         ctx.full_tracks = None
         _prompt_regenerate(ctx, state)
 
@@ -394,13 +443,18 @@ def _step09(ctx: _PipelineContext, state: PipelineState):
 
 def _prompt_regenerate(ctx: _PipelineContext, state: PipelineState):
     """Ask whether to regenerate downstream outputs after track corrections."""
-    print("\n" + "=" * 60)
-    print("Tracks were modified during correction.")
-    print("Downstream outputs (reconstruction, metrics, plots) are now stale.")
-    print("=" * 60)
-    print("\nOptions:")
-    print("  [y] Regenerate now  (re-runs Steps 7-8)")
-    print("  [n] Skip for now    (regenerate later with --from-step 7 --to-step 8 --force)")
+    from sleap_pipeline.terminal_ui import console
+    console.print()
+    from rich.panel import Panel
+    console.print(Panel(
+        "[bold yellow]Tracks were modified during correction.[/bold yellow]\n"
+        "Downstream outputs (reconstruction, metrics, plots) are now stale.\n\n"
+        "[bold]Options:[/bold]\n"
+        "  [green]y[/green] Regenerate now  (re-runs Steps 7-8)\n"
+        "  [dim]n[/dim] Skip for now    (regenerate later with "
+        "--from-step 7 --to-step 8 --force)",
+        title="Track Correction", border_style="yellow", width=70))
+
     try:
         answer = input("\nRegenerate downstream outputs now? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -409,28 +463,30 @@ def _prompt_regenerate(ctx: _PipelineContext, state: PipelineState):
     if answer in ("y", "yes"):
         logging.info("Regenerating downstream outputs (Steps 7-8)...")
         try:
-            state.mark_running(STEP_NAMES[6])  # step07
+            state.mark_running(STEP_NAMES[6])
             outputs_7 = _step07(ctx, state)
             state.mark_complete(STEP_NAMES[6], outputs=outputs_7)
             logging.info("Step 7 (reconstruct): complete")
 
-            state.mark_running(STEP_NAMES[7])  # step08
+            state.mark_running(STEP_NAMES[7])
             outputs_8 = _step08(ctx, state)
             state.mark_complete(STEP_NAMES[7], outputs=outputs_8)
             logging.info("Step 8 (metrics): complete")
 
-            print("\nSteps 7-8 regenerated successfully.")
+            console.print("\n[green]Steps 7-8 regenerated successfully.[/green]")
         except Exception as exc:
             logging.error(f"Regeneration failed: {exc}")
-            print(f"\nRegeneration failed: {exc}")
-            print("You can retry later with: --from-step 7 --to-step 8 --force")
+            console.print(f"\n[red]Regeneration failed: {exc}[/red]")
+            console.print("[dim]You can retry later with: "
+                          "--from-step 7 --to-step 8 --force[/dim]")
     else:
         logging.info("Skipping downstream regeneration (user deferred).")
-        print("\nSkipped. When ready, regenerate with:")
-        print("  sleap-pipeline <main_dir> <video_folder> --from-step 7 --to-step 8 --force")
+        console.print("\n[dim]Skipped. When ready, regenerate with:[/dim]")
+        console.print("[dim]  sleap-pipeline <main_dir> <video_folder> "
+                      "--from-step 7 --to-step 8 --force[/dim]")
 
 
-def _step10(ctx: _PipelineContext, state: PipelineState):
+def _step10(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step10_labelled_video
     ctx._load_shortened_tracks()
     ctx._load_full_tracks()
@@ -451,11 +507,19 @@ def _step10(ctx: _PipelineContext, state: PipelineState):
     return [str(p) for p in outputs]
 
 
-def _step11(ctx: _PipelineContext, state: PipelineState):
+def _step11(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step11_notebook
     vid_id = ctx.video_folder.name if ctx.video_folder else ""
     nb_path = step11_notebook.run(ctx.output_dir, ctx.cfg, vid_id=vid_id)
     return [str(nb_path)]
+
+
+# Register step functions
+STEP_FUNCS = {
+    1: _step01, 2: _step02, 3: _step03, 4: _step04,
+    5: _step05, 6: _step06, 7: _step07, 8: _step08,
+    9: _step09, 10: _step10, 11: _step11,
+}
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -463,13 +527,11 @@ def _step11(ctx: _PipelineContext, state: PipelineState):
 def _find_first_video(video_folder: Path) -> Path:
     """Find the first video file in the folder tree."""
     exts = {".mp4", ".avi", ".mov", ".mkv"}
-    # Check subdirectories first (numbered chunks)
     for sub in sorted(video_folder.iterdir()):
         if sub.is_dir():
             for f in sorted(sub.iterdir()):
                 if f.is_file() and f.suffix.lower() in exts:
                     return f
-    # Then direct children
     for f in sorted(video_folder.iterdir()):
         if f.is_file() and f.suffix.lower() in exts:
             return f
@@ -480,6 +542,8 @@ def _find_first_video(video_folder: Path) -> Path:
 def _list_variables(output_dir: Path, cfg: dict) -> int:
     """Print available metric columns for custom formula authoring."""
     import pandas as pd
+    from sleap_pipeline.terminal_ui import console
+
     scopes = {
         "perframe": "metrics_perframe.csv",
         "summary": "session_summary.csv",
@@ -492,24 +556,27 @@ def _list_variables(output_dir: Path, cfg: dict) -> int:
         if csv_path.exists():
             cols = pd.read_csv(csv_path, nrows=0).columns.tolist()
             found_any = True
-            print(f"\n── {scope} ({filename}) ── {len(cols)} columns")
+            console.print(f"\n[bold cyan]{scope}[/bold cyan] "
+                          f"[dim]({filename}) \u2014 {len(cols)} columns[/dim]")
             for c in sorted(cols):
-                print(f"  {c}")
+                console.print(f"  {c}")
         else:
-            print(f"\n── {scope} ── (not yet computed, run Step 8 first)")
+            console.print(f"\n[bold cyan]{scope}[/bold cyan] "
+                          f"[dim]\u2014 not yet computed, run Step 8 first[/dim]")
 
-    # Show any custom metrics already in config
     cm = cfg.get("custom_metrics", {})
     custom_count = sum(len(cm.get(s, [])) for s in ("perframe", "summary", "interanimal"))
     if custom_count:
-        print(f"\n── custom metrics defined in config ── {custom_count} total")
+        console.print(f"\n[bold cyan]custom metrics[/bold cyan] "
+                      f"[dim]\u2014 {custom_count} defined in config[/dim]")
         for scope in ("perframe", "summary", "interanimal"):
             for d in cm.get(scope, []):
-                print(f"  [{scope}] {d.get('name', '?')}: {d.get('formula', '?')}")
+                console.print(f"  [{scope}] {d.get('name', '?')}: "
+                              f"{d.get('formula', '?')}")
 
     if not found_any:
-        print("\nHint: run Step 8 first to generate metrics CSVs, "
-              "then re-run --list-variables.")
+        console.print("\n[dim]Hint: run Step 8 first to generate metrics CSVs, "
+                      "then re-run --list-variables.[/dim]")
     return 0
 
 
@@ -535,14 +602,17 @@ def _validate(state, from_step, to_step) -> int:
 def _init_config() -> int:
     """Copy default config to current directory."""
     import yaml
+    from sleap_pipeline.terminal_ui import console
     dest = Path.cwd() / CONFIG_FILENAME
     if dest.exists():
-        print(f"{CONFIG_FILENAME} already exists in current directory.")
+        console.print(f"[yellow]{CONFIG_FILENAME} already exists in "
+                      f"current directory.[/yellow]")
         return 1
     with open(dest, "w") as fh:
         yaml.dump(DEFAULTS, fh, default_flow_style=False, sort_keys=False)
-    print(f"Default config written to {dest}")
-    print("Edit this file to set your model paths and parameters.")
+    console.print(f"[green]\u2713[/green] Default config written to {dest}")
+    console.print("[dim]Edit this file to set your model paths and "
+                  "parameters.[/dim]")
     return 0
 
 
@@ -576,6 +646,8 @@ def _parse_args(argv=None):
                    help="Check dependency status and exit")
     p.add_argument("--build-ext", action="store_true",
                    help="Build optional Cython acceleration extensions")
+    p.add_argument("--no-tui", action="store_true",
+                   help="Force direct (headless) mode")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
@@ -583,21 +655,23 @@ def _parse_args(argv=None):
 
 def _check_deps() -> int:
     """Check and report status of all dependencies."""
+    from sleap_pipeline.terminal_ui import (
+        deps_table_start, deps_row_ok, deps_row_fail, deps_row_info,
+        deps_table_print,
+    )
+
+    table = deps_table_start(__version__)
 
     def _check(name, import_fn, extra_info=None):
         try:
             ver = import_fn()
-            print(f"  [OK] {name}: {ver}")
+            deps_row_ok(table, name, str(ver))
             return True
-        except Exception as e:
-            hint = f" -- {extra_info}" if extra_info else ""
-            print(f"  [!!] {name}: NOT FOUND{hint}")
+        except Exception:
+            deps_row_fail(table, name, extra_info or "")
             return False
 
-    print(f"\nsleap-pipeline v{__version__} -- Dependency Status\n")
-
     # Core Python packages
-    print("Core packages:")
     _check("numpy", lambda: __import__("numpy").__version__)
     _check("scipy", lambda: __import__("scipy").__version__)
     _check("pandas", lambda: __import__("pandas").__version__)
@@ -605,38 +679,34 @@ def _check_deps() -> int:
     _check("h5py", lambda: __import__("h5py").__version__)
     _check("shapely", lambda: __import__("shapely").__version__)
     _check("matplotlib", lambda: __import__("matplotlib").__version__)
+    _check("rich", lambda: __import__("rich").__version__)
+    _check("textual", lambda: __import__("textual").__version__)
 
     # SLEAP I/O
-    print("\nSLEAP:")
     _check("sleap-io", lambda: __import__("sleap_io").__version__)
 
     # SLEAP inference CLI
-    print()
     try:
         import subprocess
         result = subprocess.run(
             ["sleap", "track", "--help"],
             capture_output=True, text=True, timeout=10)
         if result.returncode == 0:
-            print("  [OK] sleap track CLI: available")
+            deps_row_ok(table, "sleap track CLI", "available")
         else:
-            print("  [!!] sleap track CLI: NOT FOUND")
-            print("       Install with: pip install sleap-nn")
+            deps_row_fail(table, "sleap track CLI", "pip install sleap-nn")
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        print("  [!!] sleap track CLI: NOT FOUND")
-        print("       Install with: pip install sleap-nn")
+        deps_row_fail(table, "sleap track CLI", "pip install sleap-nn")
 
-    # Motion detection (internal)
-    print("\nMotion detection:")
+    # Motion detection
     from sleap_pipeline.argos import _HAS_CYTHON
     if _HAS_CYTHON:
-        print("  [OK] Cython-accelerated motion detection: available")
+        deps_row_ok(table, "Cython motion detection", "available")
     else:
-        print("  [--] Cython acceleration: not built (using pure Python)")
-        print("       Build with: sleap-pipeline --build-ext")
+        deps_row_info(table, "Cython acceleration",
+                      "not built (sleap-pipeline --build-ext)")
 
     # GUI
-    print("\nGUI:")
     _check("napari", lambda: __import__("napari").__version__,
            "pip install napari")
     _check("magicgui", lambda: __import__("magicgui").__version__,
@@ -645,7 +715,6 @@ def _check_deps() -> int:
            "pip install PyQt5")
 
     # External tools
-    print("\nExternal tools:")
     try:
         import subprocess
         result = subprocess.run(
@@ -653,14 +722,13 @@ def _check_deps() -> int:
             capture_output=True, text=True, timeout=5)
         if result.returncode == 0:
             ver_line = result.stdout.split("\n")[0] if result.stdout else "OK"
-            print(f"  [OK] FFmpeg: {ver_line.strip()}")
+            deps_row_ok(table, "FFmpeg", ver_line.strip())
         else:
-            print("  [!!] FFmpeg: NOT FOUND")
+            deps_row_fail(table, "FFmpeg", "ffmpeg.org/download.html")
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        print("  [!!] FFmpeg: NOT FOUND")
-        print("       Install from: https://ffmpeg.org/download.html")
+        deps_row_fail(table, "FFmpeg", "ffmpeg.org/download.html")
 
-    print()
+    deps_table_print(table)
     return 0
 
 

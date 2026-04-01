@@ -1,0 +1,367 @@
+"""Main Textual application for the SLEAP pipeline interactive TUI."""
+
+import logging
+import time
+import traceback
+from pathlib import Path
+
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.widgets import Footer, Header, Input, RichLog, Static
+
+from sleap_pipeline import __version__
+from sleap_pipeline.pipeline_state import STEP_NAMES, PipelineState
+from sleap_pipeline.run_manager import RunManager
+from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES, format_duration
+from sleap_pipeline.tui.commands import (
+    Command, parse, open_config, format_runs_list,
+)
+from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
+
+
+# ── Logging handler that writes to the RichLog widget ──────────────────────
+
+class _TUILogHandler(logging.Handler):
+    """Routes log records into a Textual RichLog widget."""
+
+    def __init__(self, log_widget: RichLog):
+        super().__init__()
+        self._log = log_widget
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            self._log.write(msg)
+        except Exception:
+            pass
+
+
+# ── CSS ────────────────────────────────────────────────────────────────────
+
+APP_CSS = """\
+#sidebar {
+    width: 32;
+    dock: left;
+    border-right: solid $primary-background;
+    padding: 1;
+}
+
+#main-area {
+    width: 1fr;
+}
+
+#log-view {
+    height: 1fr;
+    border: solid $primary-background;
+    padding: 0 1;
+}
+
+#progress-bar {
+    height: auto;
+    max-height: 4;
+    padding: 0 1;
+}
+
+#command-input {
+    dock: bottom;
+    height: 3;
+    padding: 0 1;
+}
+
+#help-panel {
+    padding: 1;
+}
+"""
+
+
+class PipelineApp(App):
+    """Interactive terminal UI for the SLEAP tracking pipeline."""
+
+    TITLE = "SLEAP Pipeline"
+    CSS = APP_CSS
+
+    BINDINGS = [
+        Binding("f1", "show_help", "Help", show=True),
+        Binding("f5", "refresh_status", "Refresh", show=True),
+        Binding("ctrl+c", "cancel_step", "Stop", show=True),
+        Binding("ctrl+q", "quit_app", "Quit", show=True),
+    ]
+
+    def __init__(self, main_dir: Path, video_folder: Path,
+                 video_folder_name: str, output_dir: Path,
+                 dirs: dict, cfg: dict, state: PipelineState, **kwargs):
+        super().__init__(**kwargs)
+        self.main_dir = main_dir
+        self.video_folder = video_folder
+        self.video_folder_name = video_folder_name
+        self.output_dir = output_dir
+        self.dirs = dirs
+        self.cfg = cfg
+        self.state = state
+        self.run_manager = RunManager(output_dir)
+        self._running = False
+        self._cancel_requested = False
+        # Pipeline context — created lazily
+        self._ctx = None
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with Horizontal():
+            with Vertical(id="sidebar"):
+                yield StatusSidebar(self.state, self.run_manager, id="status")
+            with Vertical(id="main-area"):
+                yield RichLog(id="log-view", highlight=True, markup=True,
+                              wrap=True, max_lines=2000)
+                yield ProgressDisplay(id="progress-bar")
+        yield Input(placeholder="Type a command (help for options)...",
+                    id="command-input")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = (
+            f"v{__version__}  |  {self.video_folder_name}  |  "
+            f"{self.output_dir}")
+
+        log_view = self.query_one("#log-view", RichLog)
+
+        # Wire logging to the log widget
+        handler = _TUILogHandler(log_view)
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s",
+            datefmt="%H:%M:%S"))
+        logging.getLogger().addHandler(handler)
+
+        # Welcome message
+        log_view.write(
+            f"[bold cyan]SLEAP Pipeline v{__version__}[/bold cyan]  "
+            f"Session: [bold]{self.video_folder_name}[/bold]")
+        log_view.write(f"Output: {self.output_dir}")
+        log_view.write("")
+        log_view.write(
+            "[dim]Type [bold]help[/bold] for available commands, "
+            "or [bold]run 1-11[/bold] to start the full pipeline.[/dim]")
+        log_view.write("")
+
+        # Focus the input
+        self.query_one("#command-input", Input).focus()
+
+    # ── Command handling ───────────────────────────────────────────────
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Handle command input."""
+        text = event.value.strip()
+        event.input.value = ""
+        if not text:
+            return
+
+        log_view = self.query_one("#log-view", RichLog)
+        log_view.write(f"[bold]> {text}[/bold]")
+
+        cmd = parse(text)
+        if cmd is None:
+            log_view.write(
+                f"[red]Unknown command: {text}[/red]  "
+                f"(type [bold]help[/bold] for options)")
+            return
+
+        self._dispatch(cmd)
+
+    def _dispatch(self, cmd: Command) -> None:
+        log_view = self.query_one("#log-view", RichLog)
+
+        if cmd.action == "quit":
+            self.exit()
+
+        elif cmd.action == "help":
+            log_view.write(HelpPanel.HELP_TEXT)
+
+        elif cmd.action == "status":
+            self._refresh_sidebar()
+            log_view.write("[green]Status refreshed.[/green]")
+
+        elif cmd.action == "config":
+            msg = open_config(self.main_dir, self.output_dir)
+            log_view.write(msg)
+            # Reload config after editor closes
+            from sleap_pipeline.config import load_config
+            self.cfg = load_config(self.main_dir)
+            log_view.write("[dim]Config reloaded.[/dim]")
+
+        elif cmd.action == "runs":
+            step_num = cmd.steps[0]
+            msg = format_runs_list(self.run_manager, step_num)
+            log_view.write(msg)
+
+        elif cmd.action == "use":
+            step_num = cmd.steps[0]
+            ok = self.run_manager.restore_run(step_num, cmd.run_id)
+            if ok:
+                log_view.write(
+                    f"[green]Restored run {cmd.run_id} for "
+                    f"step {step_num}.[/green]")
+                self.state.reset_step(STEP_NAMES[step_num - 1])
+                self.state.mark_complete(STEP_NAMES[step_num - 1])
+                self._refresh_sidebar()
+            else:
+                log_view.write(
+                    f"[red]Could not restore run {cmd.run_id}.[/red]")
+
+        elif cmd.action == "remove":
+            for step_num in cmd.steps:
+                run_id = self.run_manager.remove_step_output(step_num)
+                if run_id:
+                    self.state.reset_step(STEP_NAMES[step_num - 1])
+                    log_view.write(
+                        f"[yellow]Step {step_num} output archived "
+                        f"as {run_id}.[/yellow]")
+                else:
+                    log_view.write(
+                        f"[dim]Step {step_num}: no output to remove.[/dim]")
+            self._refresh_sidebar()
+
+        elif cmd.action in ("run", "repeat"):
+            if self._running:
+                log_view.write(
+                    "[yellow]A step is already running. "
+                    "Wait or press Ctrl+C to stop.[/yellow]")
+                return
+            if cmd.action == "repeat":
+                for s in cmd.steps:
+                    self.run_manager.archive_step_output(s)
+                    self.state.reset_step(STEP_NAMES[s - 1])
+                self._refresh_sidebar()
+            self._run_steps(cmd.steps, cmd.force or cmd.action == "repeat")
+
+    # ── Step execution (background worker) ─────────────────────────────
+
+    @work(thread=True, exclusive=True, group="pipeline")
+    def _run_steps(self, steps: list, force: bool) -> None:
+        """Execute pipeline steps in a background thread."""
+        from sleap_pipeline.cli import _PipelineContext, run_step
+
+        self._running = True
+        self._cancel_requested = False
+
+        log_view = self.query_one("#log-view", RichLog)
+        progress = self.query_one("#progress-bar", ProgressDisplay)
+
+        # Create or reuse context
+        if self._ctx is None:
+            self._ctx = _PipelineContext(
+                cfg=self.cfg, main_dir=self.main_dir,
+                video_folder=self.video_folder,
+                output_dir=self.output_dir, dirs=self.dirs)
+
+        ctx = self._ctx
+
+        for step_num in steps:
+            if self._cancel_requested:
+                self.call_from_thread(
+                    log_view.write,
+                    "[yellow]Cancelled by user.[/yellow]")
+                break
+
+            step_name = STEP_NAMES[step_num - 1]
+            status = self.state.get_status(step_name)
+            short = STEP_SHORT_NAMES.get(step_num, step_name)
+
+            if status == "complete" and not force:
+                self.call_from_thread(
+                    log_view.write,
+                    f"[dim]Step {step_num} ({short}): already complete, "
+                    f"skipping[/dim]")
+                continue
+
+            # Prerequisites
+            missing = self.state.validate_prerequisites(step_name)
+            if missing and not force:
+                self.call_from_thread(
+                    log_view.write,
+                    f"[red]Step {step_num}: prerequisites not met: "
+                    f"{', '.join(missing)}[/red]")
+                break
+
+            self.call_from_thread(
+                log_view.write,
+                f"\n[bold cyan]Step {step_num}: {short}[/bold cyan]")
+            self.state.mark_running(step_name)
+            self.call_from_thread(self._refresh_sidebar)
+
+            t0 = time.time()
+            try:
+                # For step 4, provide a progress callback
+                kwargs = {}
+                if step_num == 4:
+                    kwargs["progress_callback"] = \
+                        lambda line: self._on_sleap_line(line, progress)
+
+                outputs = run_step(ctx, self.state, step_num, **kwargs)
+                elapsed = time.time() - t0
+                self.state.mark_complete(step_name, outputs=outputs)
+                self.call_from_thread(
+                    log_view.write,
+                    f"[green]\u2713 Step {step_num} ({short}) completed in "
+                    f"{format_duration(elapsed)}[/green]")
+
+            except Exception as exc:
+                elapsed = time.time() - t0
+                self.state.mark_failed(step_name, str(exc))
+                self.call_from_thread(
+                    log_view.write,
+                    f"[red]\u2717 Step {step_num} ({short}) FAILED after "
+                    f"{format_duration(elapsed)}: {exc}[/red]")
+                logging.error(traceback.format_exc())
+                break
+            finally:
+                self.call_from_thread(progress.hide)
+                self.call_from_thread(self._refresh_sidebar)
+
+        self._running = False
+
+    def _on_sleap_line(self, line: str, progress: ProgressDisplay) -> None:
+        """Callback for SLEAP inference progress lines."""
+        import re
+        log_view = self.query_one("#log-view", RichLog)
+
+        # Check for tqdm progress
+        if "|" in line:
+            match = re.search(r"(\d+)/(\d+)", line)
+            if match:
+                current = int(match.group(1))
+                total = int(match.group(2))
+                self.call_from_thread(
+                    progress.show_progress, "SLEAP Inference",
+                    current, total)
+                return
+
+        # Regular log line
+        if line.strip():
+            self.call_from_thread(log_view.write, f"[dim]{line}[/dim]")
+
+    # ── Actions ────────────────────────────────────────────────────────
+
+    def _refresh_sidebar(self) -> None:
+        sidebar = self.query_one("#status", StatusSidebar)
+        sidebar.refresh_status()
+
+    def action_show_help(self) -> None:
+        log_view = self.query_one("#log-view", RichLog)
+        log_view.write(HelpPanel.HELP_TEXT)
+
+    def action_refresh_status(self) -> None:
+        self._refresh_sidebar()
+        log_view = self.query_one("#log-view", RichLog)
+        log_view.write("[green]Status refreshed.[/green]")
+
+    def action_cancel_step(self) -> None:
+        if self._running:
+            self._cancel_requested = True
+            log_view = self.query_one("#log-view", RichLog)
+            log_view.write("[yellow]Cancel requested...[/yellow]")
+        else:
+            self.exit()
+
+    def action_quit_app(self) -> None:
+        self.exit()

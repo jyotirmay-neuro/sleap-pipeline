@@ -10,7 +10,8 @@
       "Bash(python -c \"from sleap_pipeline.plots import PlotGenerator, PlotStyle; print\\(''Import OK''\\)\")",
       "Bash(python -c \"import sys; sys.path.insert\\(0,''src''\\); from sleap_pipeline.plots import PlotGenerator, PlotStyle; print\\(''Import OK''\\); print\\(''generate_all params:'', PlotGenerator.generate_all.__code__.co_varnames[:7]\\)\")",
       "Bash(python -c \"import ast; ast.parse\\(open\\(''src/sleap_pipeline/cli.py''\\).read\\(\\)\\); print\\(''cli.py OK''\\)\")",
-      "Bash(python -c \"import ast; ast.parse\\(open\\(''src/sleap_pipeline/steps/step09_visualization.py''\\).read\\(\\)\\); print\\(''step09 OK''\\)\")"
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''src/sleap_pipeline/steps/step09_visualization.py''\\).read\\(\\)\\); print\\(''step09 OK''\\)\")",
+      "Bash(pip install:*)"
     ]
   }
 }

@@ -26,15 +26,25 @@ def natural_sort_key(s) -> list:
 
 
 def get_logger(name: str, log_file: Path, level=logging.INFO) -> logging.Logger:
-    """Create a logger that writes to both *log_file* and stderr."""
-    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s",
-                            datefmt="%Y-%m-%d %H:%M:%S")
+    """Create a logger that writes to *log_file* (plain) and stderr (rich)."""
     logger = logging.getLogger(name)
     logger.setLevel(level)
     if not logger.handlers:
-        for h in [logging.FileHandler(log_file), logging.StreamHandler()]:
-            h.setFormatter(fmt)
-            logger.addHandler(h)
+        # File handler — plain text, unchanged format
+        file_fmt = logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S")
+        fh = logging.FileHandler(log_file)
+        fh.setFormatter(file_fmt)
+        logger.addHandler(fh)
+
+        # Console handler — rich styling
+        from rich.logging import RichHandler
+        from sleap_pipeline.terminal_ui import console
+        rh = RichHandler(
+            console=console, show_time=True, show_path=False,
+            markup=False, rich_tracebacks=True, level=level)
+        logger.addHandler(rh)
     return logger
 
 

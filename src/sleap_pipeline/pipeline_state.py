@@ -128,13 +128,13 @@ class PipelineState:
         }
 
     def print_status(self) -> None:
-        """Print a formatted status table to the logger."""
-        logging.info("Pipeline status:")
+        """Print a formatted status table (rich on console, plain in log)."""
+        from sleap_pipeline.terminal_ui import print_status_table
+        print_status_table(self)
+        # Also log plain text for the file handler
         for i, name in enumerate(STEP_NAMES, 1):
             status = self.get_status(name)
-            icon = {"complete": "+", "failed": "X", "running": ">",
-                    "skipped": "-", "pending": " "}.get(status, "?")
-            logging.info(f"  [{icon}] Step {i:02d}: {name:30s}  ({status})")
+            logging.info(f"  Step {i:02d}: {name:30s}  ({status})")
 
     # ── Prerequisites ───────────────────────────────────────────────────────
 
