@@ -289,9 +289,9 @@ def run(tracks: np.ndarray, node_names: List[str],
     napari.run()
 
     # Save corrected tracks
-    _save_corrections(corrected, tracks, output_dir)
+    changes_made = _save_corrections(corrected, tracks, output_dir)
 
-    return corrected
+    return corrected, changes_made
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +588,13 @@ def _add_navigation_widget(viewer, analyzer: TrackAnalyzer,
 # ---------------------------------------------------------------------------
 
 def _save_corrections(corrected, original, output_dir):
-    """Save corrected tracks if any changes were made."""
+    """Save corrected tracks if any changes were made.
+
+    Returns
+    -------
+    bool
+        True if corrections were saved, False if no changes.
+    """
     if not np.array_equal(
             np.nan_to_num(corrected), np.nan_to_num(original)):
         import h5py
@@ -613,5 +619,7 @@ def _save_corrections(corrected, original, output_dir):
         n_changed = int(np.sum(
             np.nan_to_num(corrected) != np.nan_to_num(original)))
         logging.info(f"Step 9: {n_changed} values changed")
+        return True
     else:
         logging.info("Step 9: no corrections made")
+        return False

@@ -379,11 +379,55 @@ def _step09(ctx: _PipelineContext, state: PipelineState):
     if vid is None:
         raise RuntimeError("No video found for visualization.")
     fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
-    corrected = step09_visualization.run(
+    corrected, changes_made = step09_visualization.run(
         ctx.shortened_tracks, ctx.node_names, vid,
         ctx.output_dir, ctx.cfg, fps=fps)
     ctx.shortened_tracks = corrected
+
+    if changes_made:
+        # Reset cached full tracks so downstream steps use fresh data
+        ctx.full_tracks = None
+        _prompt_regenerate(ctx, state)
+
     return ["interactive correction"]
+
+
+def _prompt_regenerate(ctx: _PipelineContext, state: PipelineState):
+    """Ask whether to regenerate downstream outputs after track corrections."""
+    print("\n" + "=" * 60)
+    print("Tracks were modified during correction.")
+    print("Downstream outputs (reconstruction, metrics, plots) are now stale.")
+    print("=" * 60)
+    print("\nOptions:")
+    print("  [y] Regenerate now  (re-runs Steps 7-8)")
+    print("  [n] Skip for now    (regenerate later with --from-step 7 --to-step 8 --force)")
+    try:
+        answer = input("\nRegenerate downstream outputs now? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = "n"
+
+    if answer in ("y", "yes"):
+        logging.info("Regenerating downstream outputs (Steps 7-8)...")
+        try:
+            state.mark_running(STEP_NAMES[6])  # step07
+            outputs_7 = _step07(ctx, state)
+            state.mark_complete(STEP_NAMES[6], outputs=outputs_7)
+            logging.info("Step 7 (reconstruct): complete")
+
+            state.mark_running(STEP_NAMES[7])  # step08
+            outputs_8 = _step08(ctx, state)
+            state.mark_complete(STEP_NAMES[7], outputs=outputs_8)
+            logging.info("Step 8 (metrics): complete")
+
+            print("\nSteps 7-8 regenerated successfully.")
+        except Exception as exc:
+            logging.error(f"Regeneration failed: {exc}")
+            print(f"\nRegeneration failed: {exc}")
+            print("You can retry later with: --from-step 7 --to-step 8 --force")
+    else:
+        logging.info("Skipping downstream regeneration (user deferred).")
+        print("\nSkipped. When ready, regenerate with:")
+        print("  sleap-pipeline <main_dir> <video_folder> --from-step 7 --to-step 8 --force")
 
 
 def _step10(ctx: _PipelineContext, state: PipelineState):
