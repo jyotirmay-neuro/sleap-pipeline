@@ -11,84 +11,53 @@
 #
 # All distance values are in pixels unless stated otherwise.
 # All time values are in seconds unless stated otherwise.
+# Sections are ordered by pipeline step.
 
 
-# ── Tracking / animal identity ─────────────────────────────────────────────────
+# ── General ───────────────────────────────────────────────────────────────────
 tracking:
   max_real_animals:   6        # Number of animals to keep after stitching.
   node_head:          "head"   # Skeleton node name used as the head anchor.
   node_thorax:        "thorax" # Skeleton node name used as the body-position anchor.
   fps_fallback:       30.0     # FPS used when it cannot be read from the video file.
 
+pipeline:
+  max_cpu_workers:             null    # null = auto (cpu_count // 2).
+  generate_full_length_video:  false   # Step 10: full-length video is very slow.
 
-# ── Chunk-boundary ID matching ─────────────────────────────────────────────────
-chunk_matching:
-  max_link_dist:      80.0     # Max px distance to match the same animal across chunks.
-
-
-# ── Global stitching ───────────────────────────────────────────────────────────
-stitching:
-  max_stitch_gap:     150      # Max frame gap between fragments to attempt linking.
-  stitch_dist_thresh: 100.0    # Max px distance between fragment end and start.
-  heading_weight:     50.0     # Weight of heading consistency vs spatial distance.
-  no_link_cost:       200.0    # Penalty cost for leaving a fragment end unlinked.
+output:
+  video_extensions: ["mp4", "avi", "mov", "mkv"]
 
 
-# ── Gap interpolation ──────────────────────────────────────────────────────────
-interpolation:
-  max_interp_frames:  25       # Max interior NaN gap length to linearly interpolate.
-
-
-# ── Behavioural metrics ────────────────────────────────────────────────────────
-metrics:
-  accustomisation_sec:       1800.0   # Seconds to skip from the beginning.
-  freeze_vel_thresh:         10.0     # px/s — below this, animal is considered frozen.
-  heading_dist_thresh:       25.0     # px — skip orientation calc if closer than this.
-  orientation_angle:         120.0    # Full cone angle (degrees) for "facing object" test.
-  bin_size_min:              20       # Rolling window width in minutes.
-  interaction_vicinity_px:   100.0    # px from object boundary for interaction.
-  zone_boundary_width_px:    40.0     # Width of annulus inside each zone boundary.
-
-
-# ── Trajectory similarity ──────────────────────────────────────────────────────
-trajectory_similarity:
-  downsample:              10
-  sliding_window_min:      20
-  trail_spatial_kernel_px: 60.0
-  trail_min_overlap_frac:  0.4
-
-
-# ── Arena cropping ─────────────────────────────────────────────────────────────
+# ── Step 1: ROI Selection ─────────────────────────────────────────────────────
 arena:
   no_crop:                false
   padding_px:             100
   reference_frame_index:  301
 
 
-# ── Video merging ──────────────────────────────────────────────────────────────
+# ── Step 2: Merge + Crop ──────────────────────────────────────────────────────
 video_merge:
   keep_audio:      false
   min_size_bytes:  1000000
 
-
-# ── Crop + merge (Step 2) ─────────────────────────────────────────────────────
 crop_merge:
   strip_audio:     true
   output_codec:    "libx264"
   output_crf:      18
 
 
-# ── Motion detection (Step 3) ─────────────────────────────────────────────────
+# ── Step 3: Motion Detection ──────────────────────────────────────────────────
 # Argos capture parameters for motion-based frame selection.
 motion_detection:
-  kernel_width:           21       # Morphological kernel size for motion detection.
-  threshold:              10       # Frame-difference threshold for motion.
-  min_area:               100      # Minimum contour area (px^2) to count as motion.
-  max_frames_per_chunk:   50000    # Max frames per output chunk.
+  kernel_width:           21       # Gaussian blur kernel size (must be odd).
+  threshold:              10       # Frame-difference pixel threshold for motion.
+  min_area:               100      # Minimum contour area (px²) to count as motion.
+  max_frames_per_chunk:   50000    # Max frames per output chunk before splitting.
   output_format:          "MJPG"   # FourCC codec for motion-shortened chunks.
 
 
-# ── SLEAP inference (Step 4) ──────────────────────────────────────────────────
+# ── Step 4: SLEAP Inference ───────────────────────────────────────────────────
 sleap_inference:
   centroid_model:  null            # REQUIRED: path to trained centroid model folder.
   instance_model:  null            # REQUIRED: path to trained instance model folder.
@@ -117,32 +86,38 @@ sleap_inference:
   filter_min_instance_score:    0.1
 
 
-# ── Interactive visualization (Step 9) ────────────────────────────────────────
-visualization:
-  backend:                   "napari"
-  swap_detection_window:     50
-  outlier_jump_threshold_px: 200
+# ── Step 6: Stitch + Merge ────────────────────────────────────────────────────
+chunk_matching:
+  max_link_dist:      80.0     # Max px distance to match the same animal across chunks.
+
+stitching:
+  max_stitch_gap:     150      # Max frame gap between fragments to attempt linking.
+  stitch_dist_thresh: 100.0    # Max px distance between fragment end and start.
+  heading_weight:     50.0     # Weight of heading consistency vs spatial distance.
+  no_link_cost:       200.0    # Penalty cost for leaving a fragment end unlinked.
 
 
-# ── Pipeline orchestrator ──────────────────────────────────────────────────────
-pipeline:
-  max_cpu_workers:             null    # null = auto (cpu_count // 2).
-  generate_full_length_video:  false   # Step 10: full-length video is very slow.
+# ── Step 7: Reconstruct ───────────────────────────────────────────────────────
+interpolation:
+  max_interp_frames:  25       # Max interior NaN gap length to linearly interpolate.
 
 
-# ── Labelled video rendering ──────────────────────────────────────────────────
-labelled_video:
-  trail_length_frames:  150
-  node_radius_px:       3
-  edge_width_px:        1
-  node_alpha:           180
-  trail_alpha_max:      200
-  trail_alpha_min:      10
-  output_codec:         "mp4v"
-  arena_crop:           true
+# ── Step 8: Metrics ───────────────────────────────────────────────────────────
+metrics:
+  accustomisation_sec:       1800.0   # Seconds to skip from the beginning.
+  freeze_vel_thresh:         10.0     # px/s — below this, animal is considered frozen.
+  heading_dist_thresh:       25.0     # px — skip orientation calc if closer than this.
+  orientation_angle:         120.0    # Full cone angle (degrees) for "facing object" test.
+  bin_size_min:              20       # Rolling window width in minutes.
+  interaction_vicinity_px:   100.0    # px from object boundary for interaction.
+  zone_boundary_width_px:    40.0     # Width of annulus inside each zone boundary.
 
+trajectory_similarity:
+  downsample:              10
+  sliding_window_min:      20
+  trail_spatial_kernel_px: 60.0
+  trail_min_overlap_frac:  0.4
 
-# ── Plot style ────────────────────────────────────────────────────────────────
 plot_style:
   dpi:                    300
   fig_width:              10
@@ -165,8 +140,6 @@ plot_style:
   gif_fps:                10
   gif_window_min:         5
 
-
-# ── Colour palettes ──────────────────────────────────────────────────────────
 colours:
   tracks:   ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4",
              "#42d4f4","#f032e6","#bfef45","#fabed4","#469990"]
@@ -176,6 +149,23 @@ colours:
              "#1f77b4","#ff7f0e","#2ca02c","#bcbd22","#7f7f7f"]
 
 
-# ── Output ────────────────────────────────────────────────────────────────────
-output:
-  video_extensions: ["mp4", "avi", "mov", "mkv"]
+# ── Step 9: Interactive Visualization ────────────────────────────────────────
+# Argos-inspired breakpoint detection parameters.
+visualization:
+  backend:                   "napari"
+  swap_detection_window:     50
+  outlier_jump_threshold_px: 200      # px displacement to flag as a track jump.
+  jump_max_frame_gap:        5        # Max frame gap between positions when checking
+                                      # for jumps (wider gaps are skipped).
+
+
+# ── Step 10: Labelled Video ───────────────────────────────────────────────────
+labelled_video:
+  trail_length_frames:  150
+  node_radius_px:       3
+  edge_width_px:        1
+  node_alpha:           180
+  trail_alpha_max:      200
+  trail_alpha_min:      10
+  output_codec:         "mp4v"
+  arena_crop:           true

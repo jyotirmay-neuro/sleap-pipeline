@@ -7,14 +7,66 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-# ── Built-in defaults ────────────────────────────────────────────────────────
+# ── Built-in defaults (ordered by pipeline step) ─────────────────────────────
 DEFAULTS: dict = {
+    # General
     "tracking": {
         "max_real_animals": 6,
         "node_head": "head",
         "node_thorax": "thorax",
         "fps_fallback": 30.0,
     },
+    "pipeline": {
+        "max_cpu_workers": None,
+        "generate_full_length_video": False,
+    },
+    "output": {"video_extensions": ["mp4", "avi", "mov", "mkv"]},
+    # Step 1: ROI Selection
+    "arena": {"no_crop": False, "padding_px": 100, "reference_frame_index": 0},
+    # Step 2: Merge + Crop
+    "video_merge": {"keep_audio": False, "min_size_bytes": 1_000_000},
+    "crop_merge": {
+        "strip_audio": True,
+        "output_codec": "libx264",
+        "output_crf": 18,
+    },
+    # Step 3: Motion Detection (Argos capture parameters)
+    "motion_detection": {
+        "kernel_width": 21,
+        "threshold": 10,
+        "min_area": 100,
+        "max_frames_per_chunk": 50000,
+        "output_format": "MJPG",
+    },
+    # Step 4: SLEAP Inference
+    "sleap_inference": {
+        "centroid_model": None,
+        "instance_model": None,
+        "batch_size": 4,
+        "device": "cuda:0",
+        "peak_threshold": 0.35,
+        "max_instances": 8,
+        "ensure_grayscale": True,
+        "tracking_window_size": 20,
+        "min_instance_peaks": 1,
+        "use_flow": True,
+        "candidates_method": "fixed_window",
+        "track_matching_method": "hungarian",
+        "features": "centroids",
+        "scoring_method": "euclidean_dist",
+        "scoring_reduction": "mean",
+        "of_window_size": 13,
+        "of_max_levels": 3,
+        "of_img_scale": 0.75,
+        "min_new_track_points": 1,
+        "min_match_points": 1,
+        "filter_overlapping": True,
+        "filter_overlapping_method": "iou",
+        "filter_overlapping_threshold": 0.75,
+        "filter_min_mean_node_score": 0.1,
+        "filter_min_instance_score": 0.1,
+    },
+    # Step 6: Stitch + Merge
     "chunk_matching": {"max_link_dist": 80.0},
     "stitching": {
         "max_stitch_gap": 150,
@@ -22,7 +74,9 @@ DEFAULTS: dict = {
         "heading_weight": 50.0,
         "no_link_cost": 150.0,
     },
+    # Step 7: Reconstruct
     "interpolation": {"max_interp_frames": 15},
+    # Step 8: Metrics
     "metrics": {
         "freeze_vel_thresh": 1.0,
         "heading_dist_thresh": 20.0,
@@ -37,18 +91,6 @@ DEFAULTS: dict = {
         "sliding_window_min": 20,
         "trail_spatial_kernel_px": 30.0,
         "trail_min_overlap_frac": 0.3,
-    },
-    "arena": {"no_crop": False, "padding_px": 100, "reference_frame_index": 0},
-    "video_merge": {"keep_audio": False, "min_size_bytes": 1_000_000},
-    "labelled_video": {
-        "trail_length_frames": 60,
-        "node_radius_px": 3,
-        "edge_width_px": 1,
-        "node_alpha": 180,
-        "trail_alpha_max": 200,
-        "trail_alpha_min": 10,
-        "output_codec": "mp4v",
-        "arena_crop": True,
     },
     "plot_style": {
         "dpi": 300,
@@ -92,55 +134,23 @@ DEFAULTS: dict = {
         "interanimal": [],
         "plots": [],
     },
-    "output": {"video_extensions": ["mp4", "avi", "mov", "mkv"]},
-    # New pipeline-specific sections
-    "crop_merge": {
-        "strip_audio": True,
-        "output_codec": "libx264",
-        "output_crf": 18,
-    },
-    "motion_detection": {
-        "kernel_width": 21,
-        "threshold": 10,
-        "min_area": 100,
-        "max_frames_per_chunk": 50000,
-        "output_format": "MJPG",
-    },
-    "sleap_inference": {
-        "centroid_model": None,
-        "instance_model": None,
-        "batch_size": 4,
-        "device": "cuda:0",
-        "peak_threshold": 0.35,
-        "max_instances": 8,
-        "ensure_grayscale": True,
-        "tracking_window_size": 20,
-        "min_instance_peaks": 1,
-        "use_flow": True,
-        "candidates_method": "fixed_window",
-        "track_matching_method": "hungarian",
-        "features": "centroids",
-        "scoring_method": "euclidean_dist",
-        "scoring_reduction": "mean",
-        "of_window_size": 13,
-        "of_max_levels": 3,
-        "of_img_scale": 0.75,
-        "min_new_track_points": 1,
-        "min_match_points": 1,
-        "filter_overlapping": True,
-        "filter_overlapping_method": "iou",
-        "filter_overlapping_threshold": 0.75,
-        "filter_min_mean_node_score": 0.1,
-        "filter_min_instance_score": 0.1,
-    },
+    # Step 9: Interactive Visualization (Argos-inspired breakpoint detection)
     "visualization": {
         "backend": "napari",
         "swap_detection_window": 50,
         "outlier_jump_threshold_px": 200,
+        "jump_max_frame_gap": 5,
     },
-    "pipeline": {
-        "max_cpu_workers": None,
-        "generate_full_length_video": False,
+    # Step 10: Labelled Video
+    "labelled_video": {
+        "trail_length_frames": 60,
+        "node_radius_px": 3,
+        "edge_width_px": 1,
+        "node_alpha": 180,
+        "trail_alpha_max": 200,
+        "trail_alpha_min": 10,
+        "output_codec": "mp4v",
+        "arena_crop": True,
     },
 }
 

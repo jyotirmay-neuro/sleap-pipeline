@@ -38,6 +38,7 @@ class TrackAnalyzer:
 
     def __init__(self, tracks: np.ndarray, node_names: List[str],
                  jump_threshold: float = 200.0,
+                 jump_max_frame_gap: int = 5,
                  anchor_node: str = "nose") -> None:
         """
         Parameters
@@ -46,6 +47,9 @@ class TrackAnalyzer:
         node_names : list of str
         jump_threshold : float
             Distance in pixels that constitutes a "jump" (likely error).
+        jump_max_frame_gap : int
+            Max frame gap between consecutive valid positions when checking
+            for spatial jumps. Pairs further apart are skipped.
         anchor_node : str
             Node name to use for position-based calculations. Falls back
             to node 0 if not found.
@@ -54,6 +58,7 @@ class TrackAnalyzer:
         self.node_names = node_names
         self.n_frames, self.n_tracks, self.n_nodes, _ = tracks.shape
         self.jump_threshold = jump_threshold
+        self.jump_max_frame_gap = jump_max_frame_gap
 
         # Resolve anchor node index
         try:
@@ -90,7 +95,7 @@ class TrackAnalyzer:
                 f_prev = valid_indices[i - 1]
                 f_cur = valid_indices[i]
                 # Only consider consecutive or near-consecutive frames
-                if f_cur - f_prev > 5:
+                if f_cur - f_prev > self.jump_max_frame_gap:
                     continue
                 dx = pos[f_cur, 0] - pos[f_prev, 0]
                 dy = pos[f_cur, 1] - pos[f_prev, 1]
@@ -235,6 +240,7 @@ def run(tracks: np.ndarray, node_names: List[str],
     vc = cfg.get("visualization", {})
     track_cols = cfg.get("colours", {}).get("tracks", [])
     jump_thresh = vc.get("outlier_jump_threshold_px", 200.0)
+    jump_max_frame_gap = vc.get("jump_max_frame_gap", 5)
 
     n_frames, n_tracks, n_nodes, _ = tracks.shape
     corrected = tracks.copy()
@@ -243,6 +249,7 @@ def run(tracks: np.ndarray, node_names: List[str],
     analyzer = TrackAnalyzer(
         corrected, node_names,
         jump_threshold=jump_thresh,
+        jump_max_frame_gap=jump_max_frame_gap,
         anchor_node=cfg.get("tracking", {}).get("node_head", "nose"))
 
     breakpoints = analyzer.get_all_breakpoints()

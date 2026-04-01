@@ -272,4 +272,4 @@ All derived code is marked with attribution headers. The GPL-3.0 license text is
 
 ## License
 
-This project is licensed under **MIT**, except for the `src/sleap_pipeline/argos/` directory which is derived from Argos and licensed under **GPL-3.0**. See `src/sleap_pipeline/argos/LICENSE` for the full GPL-3.0 text.
+This project is licensed under **MIT**, except for the `src/sleap_pipeline/argos/` directory which is derived from Argos and licensed under **GPL-3.0**. See `src/sleap_pipeline/argos/ARGOS_LICENSE` for the full GPL-3.0 text.
