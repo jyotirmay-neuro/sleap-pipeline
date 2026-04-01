@@ -42,7 +42,7 @@ class _TUILogHandler(logging.Handler):
 
 APP_CSS = """\
 #sidebar {
-    width: 32;
+    width: 64; 
     dock: left;
     border-right: solid $primary-background;
     padding: 1;
@@ -66,7 +66,7 @@ APP_CSS = """\
 
 #command-input {
     dock: bottom;
-    height: 3;
+    height: 6;
     padding: 0 1;
 }
 

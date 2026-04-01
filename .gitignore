@@ -33,6 +33,6 @@ CLAUDE.md
 .claude/commands/
 
 # Cython built file
-_motion_detec_cy.c
-_motion_detec_cy.cpython-312-x86_64-linux-gnu.so
-_motion_detec_cy.pyx
+src/sleap_pipeline/argos/_motion_detect_cy.c
+src/sleap_pipeline/argos/_motion_detect_cy.cpython-312-x86_64-linux-gnu.so
+src/sleap_pipeline/argos/_motion_detect_cy.pyx
