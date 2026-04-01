@@ -31,3 +31,8 @@ Thumbs.db
 # Claude Code — local dev context, do not share
 CLAUDE.md
 .claude/commands/
+
+# Cython built file
+_motion_detec_cy.c
+_motion_detec_cy.cpython-312-x86_64-linux-gnu.so
+_motion_detec_cy.pyx
