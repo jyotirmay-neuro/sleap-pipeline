@@ -16,7 +16,8 @@ from sleap_pipeline.pipeline_state import STEP_NAMES
 # Output file patterns produced by each step (relative to output_dir)
 STEP_OUTPUTS: Dict[int, List[str]] = {
     1:  ["analysis_config.json"],
-    2:  ["videos/merged_cropped.mp4"],
+    2:  ["videos/merged.mp4", "videos/merged_cropped.mp4",
+         "data/timestamp_data.csv", "data/video_metadata.json"],
     3:  ["videos/motion_shortened_*", "data/frame_remap.json"],
     4:  ["sleap_predictions/chunk_*.predictions.slp",
          "logs/chunk_*_sleap.log"],

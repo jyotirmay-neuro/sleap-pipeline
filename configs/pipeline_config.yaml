@@ -46,6 +46,16 @@ crop_merge:
   output_codec:    "libx264"
   output_crf:      18
 
+# Timestamp integrity check (runs between merge and crop).
+# Reads yyyy-mm-dd hh:mm:ss from the bottom-right corner of every frame
+# in the uncropped merged video via Tesseract OCR.
+# Requires: pip install pytesseract  +  Tesseract-OCR installed on system.
+timestamp_validation:
+  enabled:         true
+  roi_width_px:    600       # Width of bottom-right crop region for OCR.
+  roi_height_px:   400       # Height of bottom-right crop region for OCR.
+  max_drift_sec:   2.0       # Max acceptable drift (timestamp vs frame-count duration).
+
 
 # ── Step 3: Motion Detection ──────────────────────────────────────────────────
 # Argos capture parameters for motion-based frame selection.

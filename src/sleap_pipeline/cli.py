@@ -311,9 +311,12 @@ class _PipelineContext:
 
     def _find_merged_video(self):
         if self.merged_video is None:
-            p = self.output_dir / "videos" / "merged_cropped.mp4"
-            if p.exists():
-                self.merged_video = p
+            # Prefer cropped, fall back to uncropped merge
+            for name in ("merged_cropped.mp4", "merged.mp4"):
+                p = self.output_dir / "videos" / name
+                if p.exists():
+                    self.merged_video = p
+                    break
 
     def _find_chunk_videos(self):
         if self.chunk_videos is None:
@@ -760,6 +763,17 @@ def _check_deps() -> int:
            "pip install magicgui")
     _check("PyQt5", lambda: __import__("PyQt5.QtCore").QtCore.PYQT_VERSION_STR,
            "pip install PyQt5")
+
+    # Timestamp OCR
+    _check("pytesseract", lambda: __import__("pytesseract").__version__,
+           "pip install pytesseract")
+    try:
+        import pytesseract as _pyt
+        ver = _pyt.get_tesseract_version()
+        deps_row_ok(table, "Tesseract-OCR engine", str(ver))
+    except Exception:
+        deps_row_fail(table, "Tesseract-OCR engine",
+                      "conda install tesseract -c conda-forge")
 
     # External tools
     try:

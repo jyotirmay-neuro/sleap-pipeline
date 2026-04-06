@@ -30,6 +30,13 @@ DEFAULTS: dict = {
         "output_codec": "libx264",
         "output_crf": 18,
     },
+    # Step 2 sub-step: Timestamp validation
+    "timestamp_validation": {
+        "enabled": True,
+        "roi_width_px": 600,
+        "roi_height_px": 400,
+        "max_drift_sec": 2.0,
+    },
     # Step 3: Motion Detection (Argos capture parameters)
     "motion_detection": {
         "kernel_width": 21,

@@ -21,6 +21,9 @@ dependencies = [
     "imageio",
     "imageio-ffmpeg>=0.5.0",
 
+    # OCR for timestamp validation (Step 2)
+    "pytesseract",
+
     # SLEAP I/O (lightweight, no ML dependencies)
     "sleap-io>=0.6.4",
 

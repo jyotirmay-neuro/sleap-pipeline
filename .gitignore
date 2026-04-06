@@ -31,6 +31,7 @@ Thumbs.db
 # Claude Code — local dev context, do not share
 CLAUDE.md
 .claude/commands/
+.claude.json
 
 # Cython built file
 src/sleap_pipeline/argos/_motion_detect_cy.c

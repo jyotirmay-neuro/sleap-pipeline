@@ -103,9 +103,19 @@ pip install -e .
 ```
 
 This installs the `sleap-pipeline` command and all pipeline dependencies:
-numpy, scipy, pandas, scikit-learn, opencv-contrib-python-headless, sleap-io, h5py, shapely, napari, magicgui, matplotlib, PyQt5, pyyaml, tqdm, nbformat, dask.
+numpy, scipy, pandas, scikit-learn, opencv-contrib-python-headless, sleap-io, h5py, shapely, napari, magicgui, matplotlib, PyQt5, pytesseract, pyyaml, tqdm, nbformat, dask.
 
 > **Note on motion detection:** The pipeline includes its own motion detection module (derived from [Argos](https://github.com/subhacom/argos)). No separate Argos installation is needed.
+
+### Install Tesseract OCR Engine
+
+Step 2 (Merge + Validate + Crop) uses Tesseract OCR to read embedded timestamps from video frames for integrity validation. The Python wrapper (`pytesseract`) is installed automatically above, but the **Tesseract engine itself** must be installed separately via conda:
+
+```bash
+conda install tesseract -c conda-forge -y
+```
+
+> **If you skip this:** The pipeline will still work — it gracefully skips timestamp validation and logs a warning. You can always install Tesseract later and re-run Step 2.
 
 **Verify:**
 
@@ -116,7 +126,25 @@ sleap-pipeline --help
 
 ---
 
-## Step 5: (Optional) Build Cython Acceleration
+## Step 5: Install Tesseract OCR Engine
+
+Step 2 reads timestamps embedded in video frames to validate video integrity. This requires the Tesseract OCR engine:
+
+```bash
+conda install tesseract -c conda-forge -y
+```
+
+**Verify:**
+
+```bash
+python -c "import pytesseract; print(f'Tesseract: {pytesseract.get_tesseract_version()}')"
+```
+
+> **If you skip this:** The pipeline still works — timestamp validation is gracefully skipped with a warning. You can install Tesseract later and re-run Step 2 with `--force`.
+
+---
+
+## Step 6: (Optional) Build Cython Acceleration
 
 The motion detection step can use a Cython-compiled extension for **~3–5× faster processing**. This requires a C compiler and Cython.
 
@@ -163,7 +191,7 @@ sleap-pipeline --build-ext
 
 ---
 
-## Step 6: Verify the Complete Environment
+## Step 7: Verify the Complete Environment
 
 Use the built-in dependency checker:
 
@@ -195,6 +223,10 @@ Motion detection:
   [--] Cython acceleration: not built (using pure Python)
        Build with: sleap-pipeline --build-ext
 
+Timestamp OCR:
+  [OK] pytesseract: 0.3.x
+  [OK] Tesseract-OCR engine: 5.x.x
+
 GUI:
   [OK] napari: 0.5.x
   [OK] magicgui: 0.8.x
@@ -222,7 +254,7 @@ conda install ffmpeg -c conda-forge -y
 
 ---
 
-## Step 7: Initial Configuration
+## Step 8: Initial Configuration
 
 Copy the default config to your working directory:
 
@@ -266,14 +298,17 @@ git clone https://github.com/jyotirmay-neuro/sleap-pipeline.git
 cd sleap-pipeline
 pip install -e .
 
-# 5. Optional: Cython acceleration for faster motion detection
-pip install cython       # also need a C compiler — see Step 5 above
+# 5. Tesseract OCR engine (for timestamp validation in Step 2)
+conda install tesseract -c conda-forge -y
+
+# 6. Optional: Cython acceleration for faster motion detection
+pip install cython       # also need a C compiler — see Step 6 above
 sleap-pipeline --build-ext
 
-# 6. Verify
+# 7. Verify
 sleap-pipeline --check-deps
 
-# 7. Configure
+# 8. Configure
 sleap-pipeline --init-config
 # edit pipeline_config.yaml
 ```
@@ -351,6 +386,16 @@ sleap_inference:
 ```bash
 conda install ffmpeg -c conda-forge -y
 ```
+
+### Timestamp validation skipped / `TesseractNotFoundError`
+
+The Tesseract OCR engine is not installed. Install via conda:
+
+```bash
+conda install tesseract -c conda-forge -y
+```
+
+Then re-run Step 2: `sleap-pipeline <main_dir> <video_folder> --step 2 --force`
 
 ### Motion detection is slow (no Cython)
 
