@@ -12,17 +12,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from sleap_pipeline.config import CONFIG_FILENAME, DEFAULTS, load_config
+from sleap_pipeline.config import CONFIG_FILENAME, DEFAULTS, ConfigManager
 from sleap_pipeline.pipeline_state import STEP_NAMES
 from sleap_pipeline.run_manager import RunManager
 
 
 @dataclass
 class Command:
-    action: str          # run, repeat, remove, status, config, runs, use, help, quit
+    action: str          # run, repeat, remove, status, config, configs,
+                         # use, use_config, runs, help, quit
     steps: List[int] = field(default_factory=list)  # step numbers
     force: bool = False
-    run_id: str = ""     # for 'use' command
+    run_id: str = ""     # for 'use' command (step run) or snapshot id
     raw: str = ""        # original input
 
 
@@ -50,9 +51,13 @@ def parse(text: str) -> Optional[Command]:
     if action == "status":
         return Command(action="status", raw=text)
 
-    # config
+    # config / edit — open base config in editor
     if action in ("config", "edit"):
         return Command(action="config", raw=text)
+
+    # configs — list available config snapshots
+    if action == "configs":
+        return Command(action="configs", raw=text)
 
     # run <N> or run <N>-<M> or run <N> --force
     if action == "run" and len(parts) >= 2:
@@ -83,8 +88,14 @@ def parse(text: str) -> Optional[Command]:
         except ValueError:
             pass
 
-    # use <N>:<run_id>
+    # use config:<snapshot_id>  — switch to a specific config snapshot
     if action == "use" and len(parts) >= 2:
+        cfg_match = re.match(r"config:(.+)", parts[1])
+        if cfg_match:
+            snap_id = cfg_match.group(1)
+            return Command(action="use_config", run_id=snap_id, raw=text)
+
+        # use <N>:<run_id>  — restore a step's archived run
         match = re.match(r"(\d+):(.+)", parts[1])
         if match:
             step_num = int(match.group(1))
@@ -116,21 +127,17 @@ def _parse_step_range(s: str) -> List[int]:
     return []
 
 
-def open_config(main_dir: Path, output_dir: Path) -> str:
-    """Open pipeline config in the system editor.
+def open_config(config_mgr: ConfigManager) -> str:
+    """Open the session base config in the system editor.
 
-    Ensures a config exists in main_dir (copies default if needed),
-    then opens it. Returns a status message.
+    Returns a status message.
     """
-    import yaml
+    cfg_path = config_mgr.base_config_path
 
-    cfg_path = main_dir / CONFIG_FILENAME
-    if not cfg_path.exists():
-        with open(cfg_path, "w") as fh:
-            yaml.dump(DEFAULTS, fh, default_flow_style=False, sort_keys=False)
-        msg = f"Created default config at {cfg_path}\n"
-    else:
-        msg = ""
+    # Ensure base config exists
+    config_mgr.ensure_base_config()
+
+    msg = ""
 
     # Open in system editor
     try:
@@ -141,9 +148,12 @@ def open_config(main_dir: Path, output_dir: Path) -> str:
         else:
             editor = os.environ.get("EDITOR", "nano")
             subprocess.Popen([editor, str(cfg_path)])
-        msg += f"Opened {cfg_path.name} in editor."
+        msg = (f"Opened {cfg_path.name} in editor.\n"
+               f"[dim]Path: {cfg_path}[/dim]\n"
+               f"[dim]Save the file, then it will be snapshotted "
+               f"automatically.[/dim]")
     except Exception as exc:
-        msg += f"Could not open editor: {exc}\nConfig is at: {cfg_path}"
+        msg = f"Could not open editor: {exc}\nConfig is at: {cfg_path}"
 
     return msg
 
@@ -161,4 +171,27 @@ def format_runs_list(run_manager: RunManager, step_num: int) -> str:
         n_files = len(r.get("files", []))
         lines.append(f"  {i}. {run_id}  ({ts})  [{n_files} file(s)]")
     lines.append(f"\nRestore with: use {step_num}:<run_id>")
+    return "\n".join(lines)
+
+
+def format_configs_list(config_mgr: ConfigManager) -> str:
+    """Format a list of available config snapshots."""
+    snapshots = config_mgr.list_snapshots()
+    if not snapshots:
+        return "No config snapshots found."
+
+    lines = ["[bold cyan]Config Snapshots[/bold cyan]"]
+    lines.append(f"  Base config: {config_mgr.base_config_path}")
+    lines.append(f"  Snapshots in: {config_mgr._snap_dir}")
+    lines.append("")
+
+    for i, snap in enumerate(snapshots, 1):
+        marker = " [green]<- active[/green]" if snap["active"] else ""
+        lines.append(
+            f"  {i}. {snap['id']}  ({snap['timestamp']})  "
+            f"hash:{snap['hash'][:12]}{marker}")
+
+    lines.append("")
+    lines.append("[dim]Switch with: use config:<snapshot_id>[/dim]")
+    lines.append("[dim]WARNING: Do not edit snapshot files manually.[/dim]")
     return "\n".join(lines)

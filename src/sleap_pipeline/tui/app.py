@@ -13,13 +13,17 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
 from sleap_pipeline import __version__
+from sleap_pipeline.config import ConfigManager
+from sleap_pipeline.config_validator import (
+    validate_step_config, get_step_config_values,
+)
 from sleap_pipeline.pipeline_state import (
     STEP_NAMES, STEP_NUM_TO_NAME, VALID_STEP_NUMS, PipelineState,
 )
 from sleap_pipeline.run_manager import RunManager
 from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES, format_duration
 from sleap_pipeline.tui.commands import (
-    Command, parse, open_config, format_runs_list,
+    Command, parse, open_config, format_runs_list, format_configs_list,
 )
 from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
 
@@ -45,7 +49,7 @@ class _TUILogHandler(logging.Handler):
 
 APP_CSS = """\
 #sidebar {
-    width: 64; 
+    width: 64;
     dock: left;
     border-right: solid $primary-background;
     padding: 1;
@@ -94,7 +98,9 @@ class PipelineApp(App):
 
     def __init__(self, main_dir: Path, video_folder: Path,
                  video_folder_name: str, output_dir: Path,
-                 dirs: dict, cfg: dict, state: PipelineState, **kwargs):
+                 dirs: dict, cfg: dict, state: PipelineState,
+                 config_mgr: ConfigManager = None,
+                 is_new_config: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.main_dir = main_dir
         self.video_folder = video_folder
@@ -103,6 +109,8 @@ class PipelineApp(App):
         self.dirs = dirs
         self.cfg = cfg
         self.state = state
+        self.config_mgr = config_mgr
+        self._is_new_config = is_new_config
         self.run_manager = RunManager(output_dir)
         self._cancel_requested = False
         self._current_step_name = None
@@ -130,10 +138,17 @@ class PipelineApp(App):
                     id="command-input")
         yield Footer()
 
+    def _build_subtitle(self) -> str:
+        """Build the subtitle showing session info and active config."""
+        parts = [f"v{__version__}", self.video_folder_name]
+        if self.config_mgr:
+            snap_id = self.config_mgr.active_snapshot_id
+            if snap_id:
+                parts.append(f"Config: {snap_id}")
+        return "  |  ".join(parts)
+
     def on_mount(self) -> None:
-        self.sub_title = (
-            f"v{__version__}  |  {self.video_folder_name}  |  "
-            f"{self.output_dir}")
+        self.sub_title = self._build_subtitle()
 
         log_view = self.query_one("#log-view", RichLog)
 
@@ -149,10 +164,25 @@ class PipelineApp(App):
             f"[bold cyan]SLEAP Pipeline v{__version__}[/bold cyan]  "
             f"Session: [bold]{self.video_folder_name}[/bold]")
         log_view.write(f"Output: {self.output_dir}")
+        if self.config_mgr:
+            snap = self.config_mgr.active_snapshot_id
+            log_view.write(
+                f"Config: [cyan]{snap or 'defaults'}[/cyan]")
         log_view.write("")
+
+        # First-run prompt
+        if self._is_new_config:
+            log_view.write(
+                "[bold yellow]First run detected.[/bold yellow]  "
+                "A default config has been created.")
+            log_view.write(
+                "Please type [bold]config[/bold] to review and edit it "
+                "(especially model paths) before running any steps.")
+            log_view.write("")
+
         log_view.write(
             "[dim]Type [bold]help[/bold] for available commands, "
-            "or [bold]run 1-11[/bold] to start the full pipeline.[/dim]")
+            "or [bold]run 1-10[/bold] to start the full pipeline.[/dim]")
         log_view.write("")
 
         # Focus the input
@@ -193,12 +223,48 @@ class PipelineApp(App):
             log_view.write("[green]Status refreshed.[/green]")
 
         elif cmd.action == "config":
-            msg = open_config(self.main_dir, self.output_dir)
-            log_view.write(msg)
-            # Reload config after editor closes
-            from sleap_pipeline.config import load_config
-            self.cfg = load_config(self.main_dir)
-            log_view.write("[dim]Config reloaded.[/dim]")
+            if self.config_mgr:
+                msg = open_config(self.config_mgr)
+                log_view.write(msg)
+                # Snapshot if changed and reload
+                new_snap = self.config_mgr.snapshot_if_changed()
+                if new_snap:
+                    self.cfg = self.config_mgr.load_active()
+                    log_view.write(
+                        f"[green]Config saved as snapshot: "
+                        f"{new_snap}[/green]")
+                    # Update context if it exists
+                    if self._ctx:
+                        self._ctx.cfg = self.cfg
+                else:
+                    self.cfg = self.config_mgr.load_active()
+                    log_view.write("[dim]Config reloaded (no changes).[/dim]")
+                self.sub_title = self._build_subtitle()
+            else:
+                log_view.write("[red]Config manager not available.[/red]")
+
+        elif cmd.action == "configs":
+            if self.config_mgr:
+                msg = format_configs_list(self.config_mgr)
+                log_view.write(msg)
+            else:
+                log_view.write("[red]Config manager not available.[/red]")
+
+        elif cmd.action == "use_config":
+            if self.config_mgr:
+                try:
+                    self.cfg = self.config_mgr.switch_to(cmd.run_id)
+                    if self._ctx:
+                        self._ctx.cfg = self.cfg
+                    log_view.write(
+                        f"[green]Switched to config: {cmd.run_id}[/green]")
+                    self.sub_title = self._build_subtitle()
+                except FileNotFoundError:
+                    log_view.write(
+                        f"[red]Config snapshot not found: {cmd.run_id}[/red]\n"
+                        f"[dim]Use 'configs' to list available snapshots.[/dim]")
+            else:
+                log_view.write("[red]Config manager not available.[/red]")
 
         elif cmd.action == "runs":
             step_num = cmd.steps[0]
@@ -294,6 +360,21 @@ class PipelineApp(App):
                         f"{', '.join(missing)}[/red]")
                     break
 
+                # Config validation (hard block)
+                cfg_errors = validate_step_config(step_num, self.cfg)
+                if cfg_errors:
+                    self.call_from_thread(
+                        log_view.write,
+                        f"[red]Step {step_num}: config validation failed:[/red]")
+                    for err in cfg_errors:
+                        self.call_from_thread(
+                            log_view.write,
+                            f"[red]  - {err}[/red]")
+                    self.call_from_thread(
+                        log_view.write,
+                        "[yellow]Fix the config (type 'config') and retry.[/yellow]")
+                    break
+
                 self.call_from_thread(
                     log_view.write,
                     f"\n[bold cyan]Step {step_num}: {short}[/bold cyan]")
@@ -311,7 +392,18 @@ class PipelineApp(App):
 
                     outputs = run_step(ctx, self.state, step_num, **kwargs)
                     elapsed = time.time() - t0
-                    self.state.mark_complete(step_name, outputs=outputs)
+
+                    # Mark complete with provenance
+                    complete_kwargs = dict(outputs=outputs)
+                    if self.config_mgr:
+                        complete_kwargs.update(
+                            config_snapshot=self.config_mgr.active_snapshot_id,
+                            config_hash=self.config_mgr.active_config_hash,
+                            config_values=get_step_config_values(
+                                step_num, self.cfg),
+                        )
+                    self.state.mark_complete(step_name, **complete_kwargs)
+
                     self.call_from_thread(
                         log_view.write,
                         f"[green]\u2713 Step {step_num} ({short}) completed in "

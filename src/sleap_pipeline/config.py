@@ -1,11 +1,20 @@
-"""Configuration loading, defaults, and archiving."""
+"""Configuration loading, defaults, archiving, and session management.
 
+The ``ConfigManager`` class owns the full config lifecycle:
+
+- **Base config** lives at ``output_dir/pipeline_config.yaml`` (user-editable).
+- **Snapshots** are immutable copies in ``output_dir/config/`` stamped by date.
+- The pipeline always runs from the *active snapshot*, tracked in
+  ``pipeline_state.json`` via its metadata API.
+"""
+
+import hashlib
 import logging
 import shutil
 import yaml
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 # ── Built-in defaults (ordered by pipeline step) ─────────────────────────────
 DEFAULTS: dict = {
@@ -194,7 +203,12 @@ def load_config(search_dir: Optional[Path] = None) -> dict:
 
 
 def archive_config(config_source_dir: Path, session_output_dir: Path) -> None:
-    """Copy the config file into the session's ``config/`` folder with a timestamp."""
+    """Copy the config file into the session's ``config/`` folder with a timestamp.
+
+    .. deprecated::
+        Use :class:`ConfigManager` instead.  Retained only for backward
+        compatibility with scripts that call it directly.
+    """
     cfg_out = session_output_dir / "config"
     cfg_out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -208,3 +222,275 @@ def archive_config(config_source_dir: Path, session_output_dir: Path) -> None:
     # Fallback: dump defaults
     with open(dest, "w") as fh:
         yaml.dump(DEFAULTS, fh, default_flow_style=False)
+
+
+# ── Config file hashing ──────────────────────────────────────────────────────
+
+def _file_sha256(path: Path) -> str:
+    """Return the SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(8192), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cfg_get(cfg: dict, dotpath: str, default=None):
+    """Retrieve a nested config value using dot-separated keys.
+
+    >>> _cfg_get({"a": {"b": 3}}, "a.b")
+    3
+    """
+    keys = dotpath.split(".")
+    node = cfg
+    for k in keys:
+        if not isinstance(node, dict) or k not in node:
+            return default
+        node = node[k]
+    return node
+
+
+# ── ConfigManager ─────────────────────────────────────────────────────────────
+
+class ConfigManager:
+    """Manages pipeline configuration lifecycle for a session.
+
+    Parameters
+    ----------
+    output_dir : Path
+        Session output directory (e.g. ``main_dir/video01_pipeline``).
+    state : PipelineState, optional
+        If provided, used to persist the active snapshot ID.  When
+        *None*, the manager still works but active-config tracking
+        across restarts relies on finding the latest snapshot on disk.
+    """
+
+    SNAPSHOT_DIR = "config"
+    SNAPSHOT_PREFIX = "config_"
+
+    def __init__(self, output_dir: Path, state=None) -> None:
+        self.output_dir = output_dir
+        self._state = state
+        self._base_path = output_dir / CONFIG_FILENAME
+        self._snap_dir = output_dir / self.SNAPSHOT_DIR
+        self._cfg: Optional[dict] = None
+        self._active_id: Optional[str] = None
+
+        # Restore active snapshot from state if available
+        if state is not None:
+            self._active_id = state.get_metadata("active_config")
+
+    # ── Base config (user-editable) ────────────────────────────────────
+
+    @property
+    def base_config_path(self) -> Path:
+        return self._base_path
+
+    def ensure_base_config(self) -> Tuple[dict, bool]:
+        """Ensure a base config exists in the session directory.
+
+        Returns ``(config_dict, is_new)`` where *is_new* is ``True``
+        when the config was just created from defaults (meaning the
+        user should be prompted to review it).
+        """
+        if self._base_path.exists():
+            cfg = self._load_yaml(self._base_path)
+            return cfg, False
+
+        # First run — create base config from defaults
+        self._base_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_defaults_yaml(self._base_path)
+        logging.info(f"Created base config at {self._base_path}")
+        cfg = self._load_yaml(self._base_path)
+        return cfg, True
+
+    def import_config(self, source: Path) -> None:
+        """Import an external config file as the new base config.
+
+        Overwrites the session base config and creates a new snapshot.
+        """
+        if not source.exists():
+            raise FileNotFoundError(f"Config file not found: {source}")
+        shutil.copy2(source, self._base_path)
+        logging.info(f"Imported config from {source}")
+        self.snapshot()
+
+    # ── Snapshots (immutable) ──────────────────────────────────────────
+
+    @property
+    def active_snapshot_id(self) -> Optional[str]:
+        """Return the active snapshot ID, or None if no snapshot exists."""
+        if self._active_id:
+            return self._active_id
+        # Fallback: find the latest snapshot on disk
+        snaps = self.list_snapshots()
+        if snaps:
+            self._active_id = snaps[-1]["id"]
+            return self._active_id
+        return None
+
+    def snapshot(self) -> str:
+        """Create an immutable snapshot of the current base config.
+
+        Returns the snapshot ID (e.g. ``config_20260406_143022``).
+        The new snapshot automatically becomes the active config.
+        """
+        if not self._base_path.exists():
+            raise FileNotFoundError(
+                f"No base config to snapshot: {self._base_path}")
+
+        self._snap_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        snap_id = f"{self.SNAPSHOT_PREFIX}{stamp}"
+        dest = self._snap_dir / f"{snap_id}.yaml"
+
+        # Avoid duplicate if snapshotted within the same second and
+        # content is identical
+        if dest.exists():
+            if _file_sha256(dest) == _file_sha256(self._base_path):
+                self._set_active(snap_id)
+                return snap_id
+            # Same second, different content — append a counter
+            for i in range(2, 100):
+                snap_id = f"{self.SNAPSHOT_PREFIX}{stamp}_{i}"
+                dest = self._snap_dir / f"{snap_id}.yaml"
+                if not dest.exists():
+                    break
+
+        shutil.copy2(self._base_path, dest)
+        self._set_active(snap_id)
+        logging.info(f"Config snapshot created: {snap_id}")
+        return snap_id
+
+    def snapshot_if_changed(self) -> Optional[str]:
+        """Create a snapshot only if the base config differs from the
+        active snapshot.  Returns the new snapshot ID, or *None* if
+        nothing changed.
+        """
+        if not self._base_path.exists():
+            return None
+        active_path = self._active_snapshot_path()
+        if active_path and active_path.exists():
+            if _file_sha256(self._base_path) == _file_sha256(active_path):
+                return None  # No change
+        return self.snapshot()
+
+    def switch_to(self, snap_id: str) -> dict:
+        """Activate a specific snapshot.  Returns the loaded config."""
+        path = self._snap_dir / f"{snap_id}.yaml"
+        if not path.exists():
+            raise FileNotFoundError(f"Snapshot not found: {snap_id}")
+        self._set_active(snap_id)
+        self._cfg = None  # force reload
+        logging.info(f"Switched to config snapshot: {snap_id}")
+        return self.load_active()
+
+    def list_snapshots(self) -> List[Dict]:
+        """Return all snapshots sorted by timestamp.
+
+        Each entry: ``{"id": str, "path": Path, "timestamp": str,
+        "hash": str, "active": bool}``.
+        """
+        if not self._snap_dir.exists():
+            return []
+        snaps = []
+        for f in sorted(self._snap_dir.glob(f"{self.SNAPSHOT_PREFIX}*.yaml")):
+            snap_id = f.stem
+            # Parse timestamp from ID
+            ts_part = snap_id[len(self.SNAPSHOT_PREFIX):]
+            try:
+                ts = datetime.strptime(
+                    ts_part[:15], "%Y%m%d_%H%M%S"
+                ).strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                ts = ts_part
+            snaps.append({
+                "id": snap_id,
+                "path": f,
+                "timestamp": ts,
+                "hash": _file_sha256(f),
+                "active": snap_id == self._active_id,
+            })
+        return snaps
+
+    # ── Loading the active config ──────────────────────────────────────
+
+    def load_active(self) -> dict:
+        """Load the active snapshot, deep-merged with defaults.
+
+        Falls back to the base config if no snapshot exists yet.
+        """
+        path = self._active_snapshot_path()
+        if path and path.exists():
+            self._cfg = self._load_yaml(path)
+            return self._cfg
+
+        # No snapshot yet — load base config directly
+        if self._base_path.exists():
+            self._cfg = self._load_yaml(self._base_path)
+            return self._cfg
+
+        logging.warning("No config found; using built-in defaults.")
+        self._cfg = DEFAULTS.copy()
+        return self._cfg
+
+    @property
+    def cfg(self) -> dict:
+        """The currently loaded config dict (loads on first access)."""
+        if self._cfg is None:
+            self.load_active()
+        return self._cfg
+
+    @property
+    def active_config_hash(self) -> Optional[str]:
+        """SHA-256 of the active snapshot file, or None."""
+        path = self._active_snapshot_path()
+        if path and path.exists():
+            return _file_sha256(path)
+        if self._base_path.exists():
+            return _file_sha256(self._base_path)
+        return None
+
+    # ── Internals ──────────────────────────────────────────────────────
+
+    def _set_active(self, snap_id: str) -> None:
+        self._active_id = snap_id
+        if self._state is not None:
+            self._state.set_metadata("active_config", snap_id)
+
+    def _active_snapshot_path(self) -> Optional[Path]:
+        if self._active_id:
+            return self._snap_dir / f"{self._active_id}.yaml"
+        return None
+
+    def _load_yaml(self, path: Path) -> dict:
+        with open(path) as fh:
+            user = yaml.safe_load(fh) or {}
+        return _deep_merge(DEFAULTS, user)
+
+    @staticmethod
+    def _write_defaults_yaml(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as fh:
+            yaml.dump(
+                DEFAULTS, fh,
+                default_flow_style=False, sort_keys=False)
+
+    # ── Migration helper ───────────────────────────────────────────────
+
+    def migrate_legacy_configs(self) -> None:
+        """Move old ``pipeline_config_TIMESTAMP.yaml`` files into the
+        snapshot directory under the new naming convention.
+
+        Idempotent — safe to call on every startup.
+        """
+        if not self._snap_dir.exists():
+            return
+        for f in sorted(self._snap_dir.glob("pipeline_config_*.yaml")):
+            old_name = f.stem  # e.g. pipeline_config_20260406_143022
+            ts_part = old_name.replace("pipeline_config_", "")
+            new_id = f"{self.SNAPSHOT_PREFIX}{ts_part}"
+            new_path = f.parent / f"{new_id}.yaml"
+            if not new_path.exists():
+                f.rename(new_path)
+                logging.info(f"Migrated legacy config: {old_name} -> {new_id}")

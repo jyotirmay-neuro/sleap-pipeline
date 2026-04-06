@@ -33,10 +33,16 @@ import shutil
 import sys
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 from sleap_pipeline import __version__
-from sleap_pipeline.config import CONFIG_FILENAME, DEFAULTS, load_config, archive_config
+from sleap_pipeline.config import (
+    CONFIG_FILENAME, DEFAULTS, ConfigManager, load_config, archive_config,
+)
+from sleap_pipeline.config_validator import (
+    validate_step_config, get_step_config_values,
+)
 from sleap_pipeline.pipeline_state import (
     STEP_NAMES, STEP_NUM_TO_NAME, VALID_STEP_NUMS, PipelineState,
 )
@@ -82,18 +88,37 @@ def main(argv=None) -> int:
     logging.getLogger().handlers = logger.handlers
     logging.getLogger().setLevel(logging.INFO)
 
-    # Config
-    cfg_search = Path(args.config).parent if args.config else main_dir
-    cfg = load_config(cfg_search)
-    archive_config(cfg_search, output_dir)
-
-    # Pipeline state
+    # Pipeline state (must exist before ConfigManager for metadata storage)
     state = PipelineState(output_dir, session_id=video_folder_name)
+
+    # Config — managed via ConfigManager
+    config_mgr = ConfigManager(output_dir, state=state)
+
+    # Migrate any legacy timestamped configs from old archive_config()
+    config_mgr.migrate_legacy_configs()
+
+    # Import external config if --config provided
+    if args.config:
+        config_mgr.import_config(Path(args.config).resolve())
+
+    # Ensure base config exists (creates from defaults on first run)
+    cfg, is_new_config = config_mgr.ensure_base_config()
+
+    # Create initial snapshot if none exists yet
+    if not config_mgr.active_snapshot_id:
+        config_mgr.snapshot()
+
+    # Load the active snapshot (merged with defaults)
+    cfg = config_mgr.load_active()
 
     # --list-steps
     if args.list_steps:
         state.print_status()
         return 0
+
+    # --audit-report: generate human-readable audit file and exit
+    if args.audit_report:
+        return _generate_audit_report(output_dir, state, config_mgr)
 
     # Determine step range
     from_step, to_step = 1, 10
@@ -119,7 +144,18 @@ def main(argv=None) -> int:
     if use_tui:
         return _launch_tui(
             main_dir, video_folder, video_folder_name,
-            output_dir, dirs, cfg, state)
+            output_dir, dirs, cfg, state, config_mgr, is_new_config)
+
+    # Direct (headless) mode — first-run prompt
+    if is_new_config:
+        from sleap_pipeline.terminal_ui import console
+        console.print(
+            f"\n[bold yellow]First run detected.[/bold yellow]\n"
+            f"A default config has been created at:\n"
+            f"  [cyan]{config_mgr.base_config_path}[/cyan]\n\n"
+            f"Please review and edit it (especially model paths), "
+            f"then rerun.\n")
+        return 0
 
     # Direct mode — run with rich-styled output
     from sleap_pipeline.terminal_ui import pipeline_banner
@@ -128,15 +164,17 @@ def main(argv=None) -> int:
     logging.info(f"sleap-pipeline v{__version__}")
     logging.info(f"Session: {video_folder_name}")
     logging.info(f"Output:  {output_dir}")
+    logging.info(f"Config:  {config_mgr.active_snapshot_id}")
     logging.info(f"Steps:   {from_step} -> {to_step}")
 
     return _run_pipeline(
-        state, cfg, main_dir, video_folder, output_dir, dirs,
+        state, cfg, config_mgr, main_dir, video_folder, output_dir, dirs,
         from_step, to_step, args.force)
 
 
 def _launch_tui(main_dir, video_folder, video_folder_name,
-                output_dir, dirs, cfg, state) -> int:
+                output_dir, dirs, cfg, state, config_mgr,
+                is_new_config=False) -> int:
     """Launch the interactive Textual TUI."""
     from sleap_pipeline.tui.app import PipelineApp
 
@@ -148,13 +186,15 @@ def _launch_tui(main_dir, video_folder, video_folder_name,
         dirs=dirs,
         cfg=cfg,
         state=state,
+        config_mgr=config_mgr,
+        is_new_config=is_new_config,
     )
     app.run()
     return 0
 
 
-def _run_pipeline(state, cfg, main_dir, video_folder, output_dir, dirs,
-                  from_step, to_step, force) -> int:
+def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
+                  dirs, from_step, to_step, force) -> int:
     """Execute pipeline steps in sequence (direct / headless mode)."""
     from sleap_pipeline.terminal_ui import (
         step_start_panel, step_complete_panel, step_skip_panel,
@@ -185,6 +225,19 @@ def _run_pipeline(state, cfg, main_dir, video_folder, output_dir, dirs,
                 f"{', '.join(missing)}")
             return 1
 
+        # Validate config for this step (hard block)
+        cfg_errors = validate_step_config(step_num, cfg)
+        if cfg_errors:
+            logging.error(
+                f"Step {step_num}: config validation failed:")
+            for err in cfg_errors:
+                logging.error(f"  - {err}")
+            logging.error(
+                "Fix the config and retry. Edit with: "
+                "sleap-pipeline --init-config  or edit "
+                f"{config_mgr.base_config_path}")
+            return 1
+
         step_start_panel(step_num, step_name)
         state.mark_running(step_name)
         t0 = time.time()
@@ -192,7 +245,13 @@ def _run_pipeline(state, cfg, main_dir, video_folder, output_dir, dirs,
         try:
             outputs = run_step(ctx, state, step_num)
             elapsed = time.time() - t0
-            state.mark_complete(step_name, outputs=outputs)
+            state.mark_complete(
+                step_name,
+                outputs=outputs,
+                config_snapshot=config_mgr.active_snapshot_id,
+                config_hash=config_mgr.active_config_hash,
+                config_values=get_step_config_values(step_num, cfg),
+            )
             step_complete_panel(step_num, elapsed)
         except Exception as exc:
             elapsed = time.time() - t0
@@ -698,9 +757,219 @@ def _parse_args(argv=None):
                    help="Build optional Cython acceleration extensions")
     p.add_argument("--no-tui", action="store_true",
                    help="Force direct (headless) mode")
+    p.add_argument("--audit-report", action="store_true",
+                   help="Generate a human-readable audit/provenance "
+                        "report and exit")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
     return p.parse_args(argv)
+
+
+def _generate_audit_report(output_dir: Path, state: PipelineState,
+                           config_mgr: ConfigManager) -> int:
+    """Generate a human-readable audit/provenance report."""
+    from sleap_pipeline.terminal_ui import console
+    from sleap_pipeline.pipeline_state import STEP_NUM_TO_NAME, VALID_STEP_NUMS
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    report_path = output_dir / f"audit_report_{stamp}.txt"
+
+    lines: list = []
+
+    def w(text: str = "") -> None:
+        lines.append(text)
+
+    sep = "=" * 72
+
+    w(f"SLEAP Pipeline — Audit Report")
+    w(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    w(f"Session:   {state.session_id}")
+    w(f"Pipeline:  v{__version__}")
+    w(f"Output:    {output_dir}")
+    w()
+
+    # ── Configuration History ──────────────────────────────────────────
+    w(sep)
+    w("CONFIGURATION HISTORY")
+    w(sep)
+    snapshots = config_mgr.list_snapshots()
+    active_id = config_mgr.active_snapshot_id
+    w(f"  Active snapshot: {active_id or '(none)'}")
+    w(f"  Base config:     {config_mgr.base_config_path}")
+    w()
+
+    if snapshots:
+        for i, snap in enumerate(snapshots, 1):
+            marker = " <- active" if snap["active"] else ""
+            w(f"  {i}. {snap['id']}  ({snap['timestamp']})"
+              f"  hash:{snap['hash'][:12]}{marker}")
+
+        # Show diffs between consecutive snapshots
+        if len(snapshots) > 1:
+            w()
+            w("  Changes between snapshots:")
+            import yaml
+            prev_cfg = None
+            for snap in snapshots:
+                with open(snap["path"]) as fh:
+                    cur_cfg = yaml.safe_load(fh) or {}
+                if prev_cfg is not None:
+                    diffs = _diff_configs(prev_cfg, cur_cfg)
+                    if diffs:
+                        prev_idx = snapshots.index(snap)
+                        prev_snap = snapshots[prev_idx - 1]
+                        w(f"    {prev_snap['id']} -> {snap['id']}:")
+                        for d in diffs:
+                            w(f"      {d}")
+                    else:
+                        w(f"    {snapshots[snapshots.index(snap)-1]['id']}"
+                          f" -> {snap['id']}: (no changes)")
+                prev_cfg = cur_cfg
+    else:
+        w("  No config snapshots found.")
+    w()
+
+    # ── Step Provenance ────────────────────────────────────────────────
+    w(sep)
+    w("STEP PROVENANCE")
+    w(sep)
+    all_info = state.all_steps_info()
+    from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES
+
+    for step_num in VALID_STEP_NUMS:
+        step_name = STEP_NUM_TO_NAME[step_num]
+        info = all_info.get(step_name, {})
+        short = STEP_SHORT_NAMES.get(step_num, step_name)
+        status = info.get("status", "pending")
+
+        w(f"Step {step_num}: {short}")
+        w(f"  Status:    {status}")
+
+        if status == "complete":
+            w(f"  Completed: {info.get('completed_at', '?')}")
+            snap = info.get("config_snapshot")
+            if snap:
+                w(f"  Config:    {snap}  "
+                  f"(hash:{info.get('config_hash', '?')[:12]})")
+            if info.get("pipeline_version"):
+                w(f"  Pipeline:  v{info['pipeline_version']}")
+            if info.get("platform"):
+                w(f"  Platform:  {info['platform']}")
+            if info.get("inputs"):
+                w(f"  Inputs:    {', '.join(info['inputs'])}")
+            if info.get("outputs"):
+                w(f"  Outputs:   {', '.join(info['outputs'])}")
+            vals = info.get("config_values_used", {})
+            if vals:
+                w(f"  Parameters used:")
+                max_key = max(len(k) for k in vals) if vals else 0
+                for k, v in sorted(vals.items()):
+                    w(f"    {k:<{max_key}} = {v!r}")
+        elif status == "failed":
+            w(f"  Failed:    {info.get('failed_at', '?')}")
+            w(f"  Error:     {info.get('error', '?')}")
+        elif status == "skipped":
+            reason = info.get("reason", "")
+            if reason:
+                w(f"  Reason:    {reason}")
+        w()
+
+    # ── Config Consistency Check ───────────────────────────────────────
+    w(sep)
+    w("CONFIG CONSISTENCY CHECK")
+    w(sep)
+
+    # Group completed steps by config snapshot
+    config_groups: dict = {}
+    for step_num in VALID_STEP_NUMS:
+        step_name = STEP_NUM_TO_NAME[step_num]
+        info = all_info.get(step_name, {})
+        if info.get("status") == "complete":
+            snap = info.get("config_snapshot", "(unknown)")
+            config_groups.setdefault(snap, []).append(step_num)
+
+    if len(config_groups) <= 1:
+        if config_groups:
+            snap_id = list(config_groups.keys())[0]
+            steps = list(config_groups.values())[0]
+            w(f"  All completed steps ({_format_step_range(steps)}) "
+              f"used config: {snap_id}")
+            w("  No consistency issues detected.")
+        else:
+            w("  No completed steps to check.")
+    else:
+        w("  WARNING: Steps were run under different config snapshots:")
+        w()
+        for snap_id, steps in sorted(config_groups.items(),
+                                      key=lambda x: min(x[1])):
+            w(f"    Steps {_format_step_range(steps)}: {snap_id}")
+
+        # Check if differing configs affect the steps that used them
+        snap_ids = list(config_groups.keys())
+        if len(snap_ids) >= 2 and all(
+            s != "(unknown)" for s in snap_ids
+        ):
+            w()
+            w("  Parameter differences between configs used:")
+            import yaml
+            snap_cfgs = {}
+            for sid in snap_ids:
+                path = config_mgr._snap_dir / f"{sid}.yaml"
+                if path.exists():
+                    with open(path) as fh:
+                        snap_cfgs[sid] = yaml.safe_load(fh) or {}
+            if len(snap_cfgs) >= 2:
+                all_sids = sorted(snap_cfgs.keys())
+                diffs = _diff_configs(
+                    snap_cfgs[all_sids[0]], snap_cfgs[all_sids[-1]])
+                if diffs:
+                    for d in diffs:
+                        w(f"    {d}")
+                else:
+                    w("    (no parameter differences found)")
+    w()
+    w(sep)
+    w(f"End of audit report.")
+
+    report_text = "\n".join(lines)
+    with open(report_path, "w", encoding="utf-8") as fh:
+        fh.write(report_text)
+
+    console.print(f"[green]Audit report written to:[/green] {report_path}")
+    return 0
+
+
+def _diff_configs(a: dict, b: dict, prefix: str = "") -> list:
+    """Return a list of human-readable differences between two config dicts."""
+    diffs = []
+    all_keys = set(list(a.keys()) + list(b.keys()))
+    for key in sorted(all_keys):
+        path = f"{prefix}{key}" if not prefix else f"{prefix}.{key}"
+        va = a.get(key)
+        vb = b.get(key)
+        if isinstance(va, dict) and isinstance(vb, dict):
+            diffs.extend(_diff_configs(va, vb, path))
+        elif va != vb:
+            diffs.append(f"{path}: {va!r} -> {vb!r}")
+    return diffs
+
+
+def _format_step_range(steps: list) -> str:
+    """Format [1,2,3,5] as '1-3, 5'."""
+    if not steps:
+        return ""
+    steps = sorted(steps)
+    ranges = []
+    start = steps[0]
+    end = steps[0]
+    for s in steps[1:]:
+        if s == end + 1:
+            end = s
+        else:
+            ranges.append(f"{start}-{end}" if start != end else str(start))
+            start = end = s
+    ranges.append(f"{start}-{end}" if start != end else str(start))
+    return ", ".join(ranges)
 
 
 def _check_deps() -> int:

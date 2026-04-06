@@ -1,0 +1,224 @@
+"""Per-step configuration validation.
+
+Each pipeline step declares which config keys it requires and what
+constitutes a valid value.  ``validate_step_config`` is called
+before executing a step and returns a list of human-readable error
+messages.  An empty list means the config is valid for that step.
+"""
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+from sleap_pipeline.config import _cfg_get
+
+# ── Rule definition ───────────────────────────────────────────────────────────
+
+
+@dataclass
+class ConfigRule:
+    """A single validation rule for a config key.
+
+    Parameters
+    ----------
+    key : str
+        Dot-separated config path (e.g. ``"sleap_inference.centroid_model"``).
+    check : callable
+        ``check(value) -> bool``.  Return *True* when valid.
+    message : str
+        Human-readable description of what the key should be.
+    required : bool
+        If *True* the key must be present and non-None.  If *False*
+        the check is only applied when the key is present.
+    """
+
+    key: str
+    check: Callable
+    message: str
+    required: bool = True
+
+
+# ── Helpers used in lambdas ───────────────────────────────────────────────────
+
+def _is_positive_int(v) -> bool:
+    return isinstance(v, int) and v > 0
+
+
+def _is_positive_number(v) -> bool:
+    return isinstance(v, (int, float)) and v > 0
+
+
+def _is_non_negative_number(v) -> bool:
+    return isinstance(v, (int, float)) and v >= 0
+
+
+def _is_positive_odd_int(v) -> bool:
+    return isinstance(v, int) and v > 0 and v % 2 == 1
+
+
+def _is_existing_path(v) -> bool:
+    return bool(v) and Path(str(v)).exists()
+
+
+def _is_nonempty_string(v) -> bool:
+    return isinstance(v, str) and len(v.strip()) > 0
+
+
+# ── Per-step validation rules ────────────────────────────────────────────────
+#
+# Steps without entries (1, 6, 10) have no config requirements
+# or only use values that always have safe defaults.
+
+STEP_VALIDATIONS: Dict[int, List[ConfigRule]] = {
+    2: [
+        ConfigRule(
+            "tracking.fps_fallback",
+            _is_positive_number,
+            "tracking.fps_fallback must be a positive number"),
+    ],
+    3: [
+        ConfigRule(
+            "motion_detection.kernel_width",
+            _is_positive_odd_int,
+            "motion_detection.kernel_width must be a positive odd integer "
+            "(e.g. 5, 11, 21)"),
+        ConfigRule(
+            "motion_detection.threshold",
+            _is_positive_int,
+            "motion_detection.threshold must be a positive integer"),
+        ConfigRule(
+            "motion_detection.min_area",
+            _is_positive_int,
+            "motion_detection.min_area must be a positive integer"),
+        ConfigRule(
+            "motion_detection.max_frames_per_chunk",
+            _is_positive_int,
+            "motion_detection.max_frames_per_chunk must be a positive integer"),
+    ],
+    4: [
+        ConfigRule(
+            "sleap_inference.centroid_model",
+            _is_existing_path,
+            "sleap_inference.centroid_model must point to an existing "
+            "model file or directory"),
+        ConfigRule(
+            "sleap_inference.instance_model",
+            _is_existing_path,
+            "sleap_inference.instance_model must point to an existing "
+            "model file or directory"),
+        ConfigRule(
+            "sleap_inference.batch_size",
+            _is_positive_int,
+            "sleap_inference.batch_size must be a positive integer"),
+        ConfigRule(
+            "sleap_inference.max_instances",
+            _is_positive_int,
+            "sleap_inference.max_instances must be a positive integer"),
+    ],
+    5: [
+        ConfigRule(
+            "tracking.max_real_animals",
+            _is_positive_int,
+            "tracking.max_real_animals must be a positive integer"),
+        ConfigRule(
+            "chunk_matching.max_link_dist",
+            _is_positive_number,
+            "chunk_matching.max_link_dist must be a positive number"),
+        ConfigRule(
+            "stitching.max_stitch_gap",
+            _is_positive_int,
+            "stitching.max_stitch_gap must be a positive integer"),
+        ConfigRule(
+            "stitching.stitch_dist_thresh",
+            _is_positive_number,
+            "stitching.stitch_dist_thresh must be a positive number"),
+    ],
+    7: [
+        ConfigRule(
+            "metrics.freeze_vel_thresh",
+            _is_non_negative_number,
+            "metrics.freeze_vel_thresh must be a non-negative number"),
+        ConfigRule(
+            "metrics.bin_size_min",
+            _is_positive_int,
+            "metrics.bin_size_min must be a positive integer",
+            required=False),
+    ],
+    8: [
+        ConfigRule(
+            "visualization.outlier_jump_threshold_px",
+            _is_positive_number,
+            "visualization.outlier_jump_threshold_px must be a positive number"),
+    ],
+    9: [
+        ConfigRule(
+            "labelled_video.trail_length_frames",
+            _is_positive_int,
+            "labelled_video.trail_length_frames must be a positive integer"),
+        ConfigRule(
+            "labelled_video.node_radius_px",
+            _is_positive_int,
+            "labelled_video.node_radius_px must be a positive integer"),
+    ],
+}
+
+# Config keys each step actually reads (used for provenance logging).
+# Only the *top-level section* keys are listed; all sub-keys within
+# each section are considered "used" when the section is read.
+STEP_CONFIG_SECTIONS: Dict[int, List[str]] = {
+    1:  [],
+    2:  ["video_merge", "crop_merge", "timestamp_validation", "tracking"],
+    3:  ["motion_detection"],
+    4:  ["sleap_inference"],
+    5:  ["tracking", "chunk_matching", "stitching", "interpolation"],
+    6:  [],
+    7:  ["metrics", "trajectory_similarity", "plot_style", "colours",
+         "custom_metrics", "arena"],
+    8:  ["visualization", "tracking", "colours"],
+    9:  ["labelled_video", "pipeline"],
+    10: [],
+}
+
+
+def validate_step_config(step_num: int, cfg: dict) -> List[str]:
+    """Validate config for a specific step.
+
+    Returns a list of error messages.  Empty list means the config
+    is valid for the given step.
+    """
+    rules = STEP_VALIDATIONS.get(step_num, [])
+    errors: List[str] = []
+    for rule in rules:
+        value = _cfg_get(cfg, rule.key)
+        if value is None:
+            if rule.required:
+                errors.append(
+                    f"{rule.key} is not set. {rule.message}")
+            continue
+        try:
+            if not rule.check(value):
+                errors.append(
+                    f"{rule.key} = {value!r} — {rule.message}")
+        except Exception as exc:
+            errors.append(
+                f"{rule.key} = {value!r} — validation error: {exc}")
+    return errors
+
+
+def get_step_config_values(step_num: int, cfg: dict) -> Dict[str, object]:
+    """Extract the config values actually used by a step.
+
+    Returns a flat dict of ``dotpath: value`` pairs suitable for
+    recording in the provenance ledger.
+    """
+    sections = STEP_CONFIG_SECTIONS.get(step_num, [])
+    values: Dict[str, object] = {}
+    for section in sections:
+        sub = cfg.get(section, {})
+        if isinstance(sub, dict):
+            for k, v in sub.items():
+                values[f"{section}.{k}"] = v
+        else:
+            values[section] = sub
+    return values

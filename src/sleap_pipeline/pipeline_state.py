@@ -1,7 +1,14 @@
-"""Pipeline state management for resume and crash recovery."""
+"""Pipeline state management, resume/crash recovery, and provenance ledger.
+
+Each step's completion record includes provenance fields (config snapshot,
+pipeline version, config values used) so that ``pipeline_state.json``
+serves as the single audit trail for the entire session.
+"""
 
 import json
 import logging
+import platform
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -88,13 +95,33 @@ class PipelineState:
         self._data["steps"][step_name]["started_at"] = datetime.now().isoformat()
         self._save()
 
-    def mark_complete(self, step_name: str,
-                      outputs: Optional[List[str]] = None) -> None:
+    def mark_complete(
+        self,
+        step_name: str,
+        outputs: Optional[List[str]] = None,
+        config_snapshot: Optional[str] = None,
+        config_hash: Optional[str] = None,
+        config_values: Optional[Dict[str, object]] = None,
+        inputs: Optional[List[str]] = None,
+    ) -> None:
         info = self._data["steps"].setdefault(step_name, {})
         info["status"] = "complete"
         info["completed_at"] = datetime.now().isoformat()
         if outputs:
             info["outputs"] = outputs
+        # Provenance fields
+        if config_snapshot:
+            info["config_snapshot"] = config_snapshot
+        if config_hash:
+            info["config_hash"] = config_hash
+        if config_values is not None:
+            info["config_values_used"] = config_values
+        if inputs:
+            info["inputs"] = inputs
+        from sleap_pipeline import __version__
+        info["pipeline_version"] = __version__
+        info["platform"] = platform.platform()
+        info["python_version"] = sys.version.split()[0]
         self._save()
 
     def mark_failed(self, step_name: str, error: str = "") -> None:
@@ -167,3 +194,15 @@ class PipelineState:
 
     def get_metadata(self, key: str, default=None):
         return self._data.get(key, default)
+
+    # ── Provenance queries ─────────────────────────────────────────────────
+
+    def get_step_info(self, step_name: str) -> dict:
+        """Return the full info dict for a step (status + provenance)."""
+        return dict(self._data["steps"].get(step_name, {}))
+
+    def all_steps_info(self) -> Dict[str, dict]:
+        """Return {step_name: info_dict} for all steps."""
+        return {
+            name: self.get_step_info(name) for name in STEP_NAMES
+        }

@@ -109,17 +109,20 @@ class HelpPanel(Static):
     HELP_TEXT = """\
 [bold cyan]Available Commands[/bold cyan]
 
-[bold]run <N>[/bold]          Run step N
-[bold]run <N>-<M>[/bold]      Run steps N through M
-[bold]repeat <N>[/bold]       Rerun step N (archives previous output)
-[bold]remove <N>[/bold]       Archive and remove step N output
-[bold]status[/bold]           Refresh the status panel
-[bold]config[/bold]           Open pipeline config in editor
-[bold]runs <N>[/bold]         List all archived runs for step N
-[bold]use <N>:<run_id>[/bold] Restore a specific archived run
-[bold]help[/bold]             Show this help
-[bold]quit[/bold]             Exit the TUI
+[bold]run <N>[/bold]              Run step N
+[bold]run <N>-<M>[/bold]          Run steps N through M
+[bold]repeat <N>[/bold]           Rerun step N (archives previous output)
+[bold]remove <N>[/bold]           Archive and remove step N output
+[bold]status[/bold]               Refresh the status panel
+[bold]config[/bold]               Open pipeline config in editor
+[bold]configs[/bold]              List config snapshots
+[bold]use config:<id>[/bold]      Switch to a specific config snapshot
+[bold]runs <N>[/bold]             List all archived runs for step N
+[bold]use <N>:<run_id>[/bold]     Restore a specific archived run
+[bold]help[/bold]                 Show this help
+[bold]quit[/bold]                 Exit the TUI
 
+[dim]Config is auto-snapshotted on edit. Snapshots are immutable.[/dim]
 [dim]Keyboard: F1=Help  F5=Refresh  Ctrl+C=Stop  Ctrl+Q=Quit[/dim]"""
 
     def on_mount(self) -> None:
