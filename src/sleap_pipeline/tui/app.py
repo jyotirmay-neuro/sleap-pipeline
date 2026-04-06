@@ -110,7 +110,7 @@ class PipelineApp(App):
         self._ctx = None
 
     @property
-    def _running(self) -> bool:
+    def _pipeline_busy(self) -> bool:
         """True if a pipeline worker is actively running."""
         return any(
             w.group == "pipeline" and w.state in (WorkerState.PENDING, WorkerState.RUNNING)
@@ -233,7 +233,7 @@ class PipelineApp(App):
             self._refresh_sidebar()
 
         elif cmd.action in ("run", "repeat"):
-            if self._running:
+            if self._pipeline_busy:
                 log_view.write(
                     "[yellow]A step is already running. "
                     "Wait or press Ctrl+C to stop.[/yellow]")
@@ -368,7 +368,7 @@ class PipelineApp(App):
         log_view.write("[green]Status refreshed.[/green]")
 
     def action_cancel_step(self) -> None:
-        if self._running:
+        if self._pipeline_busy:
             self._cancel_requested = True
             if self._current_step_name:
                 self.state.mark_failed(
