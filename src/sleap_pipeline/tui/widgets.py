@@ -9,7 +9,7 @@ from textual.widgets import Static, ProgressBar
 from rich.table import Table
 from rich.text import Text
 
-from sleap_pipeline.pipeline_state import STEP_NAMES
+from sleap_pipeline.pipeline_state import STEP_NAMES, VALID_STEP_NUMS
 from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES
 
 
@@ -47,12 +47,12 @@ class StatusSidebar(Static):
         table.add_column("", width=2, justify="center")
         table.add_column("Status", width=9, justify="center")
 
-        for i, name in enumerate(STEP_NAMES, 1):
+        for step_num, name in zip(VALID_STEP_NUMS, STEP_NAMES):
             status = self._state.get_status(name)
             icon, colour = _ICON.get(status, ("?", "white"))
-            short = STEP_SHORT_NAMES.get(i, name)
+            short = STEP_SHORT_NAMES.get(step_num, name)
             table.add_row(
-                str(i),
+                str(step_num),
                 short,
                 f"[{colour}]{icon}[/{colour}]",
                 f"[{colour}]{status}[/{colour}]",

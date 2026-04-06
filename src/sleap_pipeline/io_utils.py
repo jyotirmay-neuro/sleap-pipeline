@@ -1,4 +1,8 @@
-"""HDF5, CSV, and SLEAP SLP file I/O utilities."""
+"""SLEAP SLP, HDF5, and CSV I/O utilities.
+
+Primary format: SLEAP ``.slp`` files (via sleap-io).
+HDF5 is supported as an optional export for external tools.
+"""
 
 import inspect
 import logging
@@ -14,10 +18,133 @@ import sleap_io
 from sleap_pipeline.coord_transform import CoordTransform
 
 
+# ── SLEAP .slp helpers (primary format) ────────────────────────────────────
+
+
+def load_slp(slp_path: Path, open_videos: bool = False) -> sleap_io.Labels:
+    """Load a ``.slp`` file and return a sleap-io Labels object."""
+    labels = sleap_io.load_slp(str(slp_path), open_videos=open_videos)
+    logging.info(
+        f"Loaded SLP <- {slp_path.name} "
+        f"({len(labels.labeled_frames)} frames, "
+        f"{len(labels.tracks)} tracks)")
+    return labels
+
+
+def save_slp(labels: sleap_io.Labels, path: Path) -> Path:
+    """Save a sleap-io Labels object to ``.slp``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    labels.save(str(path))
+    logging.info(
+        f"Saved SLP -> {path.name} "
+        f"({len(labels.labeled_frames)} frames, "
+        f"{len(labels.tracks)} tracks)")
+    return path
+
+
+def labels_to_numpy(labels: sleap_io.Labels) -> Tuple[np.ndarray, List[str]]:
+    """Extract a (frames, tracks, nodes, 2) array and node names from Labels.
+
+    Returns
+    -------
+    tracks : ndarray, shape (n_frames, n_tracks, n_nodes, 2)
+    node_names : list of str
+    """
+    raw = labels.numpy()
+    if raw.ndim != 4:
+        raise ValueError(f"Unexpected Labels.numpy() shape: {raw.shape}")
+    node_names = [n.name for n in labels.skeletons[0].nodes]
+    n_skel = len(node_names)
+    # Fix axis order if needed
+    if raw.shape[2] != n_skel and raw.shape[1] == n_skel:
+        logging.warning("Labels numpy: swapped axes; correcting.")
+        raw = np.moveaxis(raw, 1, 2)
+    return raw, node_names
+
+
+def numpy_to_labels(
+    tracks: np.ndarray,
+    node_names: List[str],
+    video_path: Optional[Path] = None,
+    track_names: Optional[List[str]] = None,
+    skeleton: Optional[sleap_io.Skeleton] = None,
+    fps: float = 30.0,
+    provenance: Optional[dict] = None,
+) -> sleap_io.Labels:
+    """Build a sleap-io Labels object from a numpy tracks array.
+
+    Parameters
+    ----------
+    tracks : ndarray, shape (n_frames, n_tracks, n_nodes, 2)
+    node_names : list of str
+    video_path : Path, optional
+    track_names : list of str, optional
+    skeleton : sleap_io.Skeleton, optional
+        Reuse an existing skeleton instead of creating a new one.
+    fps : float
+    provenance : dict, optional
+        Metadata to store in Labels.provenance.
+
+    Returns
+    -------
+    sleap_io.Labels
+    """
+    n_frames, n_tracks, n_nodes, _ = tracks.shape
+
+    if skeleton is None:
+        node_objs = [sleap_io.Node(name=n) for n in node_names]
+        skeleton = sleap_io.Skeleton(nodes=node_objs)
+    skel_nodes = list(skeleton.nodes)
+
+    if track_names is None:
+        track_names = [f"animal_{t}" for t in range(n_tracks)]
+    slp_tracks = [sleap_io.Track(name=nm) for nm in track_names]
+
+    vf = str(video_path) if video_path else "unknown.mp4"
+    video = sleap_io.Video(filename=vf)
+
+    _build_instance = _make_instance_builder(skeleton, skel_nodes, slp_tracks)
+
+    lframes = []
+    for f in range(n_frames):
+        instances = []
+        for t in range(n_tracks):
+            fd = tracks[f, t]
+            if np.all(np.isnan(fd[:, 0])):
+                continue
+            inst = _build_instance(fd, t)
+            if inst is not None:
+                instances.append(inst)
+        if instances:
+            lframes.append(sleap_io.LabeledFrame(
+                video=video, frame_idx=f, instances=instances))
+
+    labels = sleap_io.Labels(
+        labeled_frames=lframes,
+        skeletons=[skeleton],
+        videos=[video],
+        tracks=slp_tracks,
+        provenance=provenance or {},
+    )
+    return labels
+
+
+def pad_tracks_array(tracks: np.ndarray, max_animals: int) -> np.ndarray:
+    """Pad the tracks axis to *max_animals* with NaN if smaller."""
+    F, T, N, D = tracks.shape
+    if T >= max_animals:
+        return tracks
+    pad = np.full((F, max_animals - T, N, D), np.nan, dtype=tracks.dtype)
+    return np.concatenate([tracks, pad], axis=1)
+
+
+# ── HDF5 helpers (optional export) ─────────────────────────────────────────
+
+
 def save_hdf5(output_dir: Path, tracks: np.ndarray, node_names: List[str],
               fps: float, vid_id: str, frame_map, transform: CoordTransform,
               merged_video, filename: str = "processed_tracks.h5") -> Path:
-    """Save processed tracks and metadata to an HDF5 file."""
+    """Save processed tracks and metadata to an HDF5 file (optional export)."""
     p = output_dir / "data" / filename
     (output_dir / "data").mkdir(parents=True, exist_ok=True)
     with h5py.File(p, "w") as fh:
@@ -48,6 +175,27 @@ def save_hdf5(output_dir: Path, tracks: np.ndarray, node_names: List[str],
                 "frame_map/chunk_idx",
                 data=np.array([m["chunk_idx"] for m in frame_map], dtype=np.int32))
     logging.info(f"Saved HDF5 -> {p.name}")
+    return p
+
+
+def export_hdf5_from_slp(slp_path: Path, output_dir: Path,
+                         fps: float = 30.0,
+                         filename: str = "exported_tracks.h5") -> Path:
+    """Load a .slp file and export its tracks as HDF5 (convenience wrapper)."""
+    labels = load_slp(slp_path)
+    tracks, node_names = labels_to_numpy(labels)
+    p = output_dir / "data" / filename
+    (output_dir / "data").mkdir(parents=True, exist_ok=True)
+    with h5py.File(p, "w") as fh:
+        fh.create_dataset("tracks", data=tracks,
+                          compression="gzip", compression_opts=4)
+        fh.create_dataset("node_names",
+                          data=np.array(node_names, dtype="S"))
+        fh.attrs["fps"] = fps
+        fh.attrs["n_tracks"] = tracks.shape[1]
+        fh.attrs["n_frames"] = tracks.shape[0]
+        fh.attrs["n_nodes"] = tracks.shape[2]
+    logging.info(f"Exported HDF5 from SLP -> {p.name}")
     return p
 
 
@@ -93,8 +241,16 @@ def load_hdf5_tracks(h5_path: Path) -> Tuple[np.ndarray, dict]:
 
 def load_slp_to_array(slp_path: Path, node_names_ref=None,
                       max_animals: int = 6
-                      ) -> Tuple[np.ndarray, List[str]]:
-    """Load a SLEAP ``.slp`` file and return a numpy array + node names."""
+                      ) -> Tuple[np.ndarray, List[str], sleap_io.Labels]:
+    """Load a SLEAP ``.slp`` file and return a numpy array, node names, and Labels.
+
+    Returns
+    -------
+    tracks : ndarray, shape (n_frames, max_animals, n_nodes, 2)
+    node_names : list of str
+    labels : sleap_io.Labels
+        The original Labels object (preserves Instance metadata).
+    """
     labels = sleap_io.load_slp(str(slp_path))
     raw = labels.numpy()
     if raw.ndim != 4:
@@ -125,59 +281,41 @@ def load_slp_to_array(slp_path: Path, node_names_ref=None,
         pad = np.full((F, max_animals - T, raw.shape[2], D), np.nan,
                        dtype=raw.dtype)
         raw = np.concatenate([raw, pad], axis=1)
-    return raw, node_names
+    return raw, node_names, labels
 
 
 def export_sleap_slp(output_dir: Path, tracks: np.ndarray,
                      node_names: List[str], merged_video,
-                     filename: str = "merged_tracks.predictions.slp") -> None:
+                     filename: str = "merged_tracks.predictions.slp",
+                     skeleton: Optional[sleap_io.Skeleton] = None,
+                     track_names: Optional[List[str]] = None,
+                     provenance: Optional[dict] = None) -> Path:
     """Write a SLEAP-compatible ``.slp`` file from a processed tracks array.
 
     Handles multiple sleap_io API versions via probe-and-fallback.
+
+    Returns
+    -------
+    Path
+        Path to the saved .slp file.
     """
     slp_path = output_dir / filename
     try:
-        n_frames, n_tracks, n_nodes_arr, _ = tracks.shape
         vf = (str(merged_video) if merged_video and Path(merged_video).exists()
               else str(output_dir / "videos" / "merged_video.mp4"))
         if not (merged_video and Path(merged_video).exists()):
             logging.warning(
                 "merged_video.mp4 not found; .slp will need manual re-linking.")
 
-        node_objs = [sleap_io.Node(name=n) for n in node_names]
-        skeleton = sleap_io.Skeleton(nodes=node_objs)
-        skel_nodes = list(skeleton.nodes)
-        slp_tracks = [sleap_io.Track(name=f"animal_{t}")
-                       for t in range(n_tracks)]
-        video = sleap_io.Video(filename=vf)
-
-        _build_instance = _make_instance_builder(skeleton, skel_nodes,
-                                                  slp_tracks)
-
-        lframes = []
-        for f in range(n_frames):
-            instances = []
-            for t in range(n_tracks):
-                fd = tracks[f, t]
-                if np.all(np.isnan(fd[:, 0])):
-                    continue
-                inst = _build_instance(fd, t)
-                if inst is not None:
-                    instances.append(inst)
-            if instances:
-                lframes.append(sleap_io.LabeledFrame(
-                    video=video, frame_idx=f, instances=instances))
-
-        labels = sleap_io.Labels(
-            labeled_frames=lframes,
-            skeletons=[skeleton],
-            videos=[video],
-            tracks=slp_tracks,
+        labels = numpy_to_labels(
+            tracks, node_names,
+            video_path=Path(vf),
+            track_names=track_names,
+            skeleton=skeleton,
+            provenance=provenance or {},
         )
-        labels.save(str(slp_path))
-        logging.info(
-            f"Saved SLEAP file -> {slp_path.name} "
-            f"({len(lframes)} labeled frames, {n_tracks} tracks)")
+        save_slp(labels, slp_path)
+        return slp_path
 
     except Exception as exc:
         logging.error(f"SLP export FAILED: {exc}\n{traceback.format_exc()}")

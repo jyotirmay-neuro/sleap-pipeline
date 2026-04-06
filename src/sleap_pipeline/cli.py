@@ -13,7 +13,7 @@ Modes::
 
 Options::
 
-    --step N          Run only step N (1-11)
+    --step N          Run only step N (1–10)
     --from-step N     Start from step N
     --to-step N       Run through step N
     --force           Overwrite existing results
@@ -37,7 +37,9 @@ from pathlib import Path
 
 from sleap_pipeline import __version__
 from sleap_pipeline.config import CONFIG_FILENAME, DEFAULTS, load_config, archive_config
-from sleap_pipeline.pipeline_state import STEP_NAMES, PipelineState
+from sleap_pipeline.pipeline_state import (
+    STEP_NAMES, STEP_NUM_TO_NAME, VALID_STEP_NUMS, PipelineState,
+)
 from sleap_pipeline.utils import get_logger, make_output_dirs
 
 
@@ -94,7 +96,7 @@ def main(argv=None) -> int:
         return 0
 
     # Determine step range
-    from_step, to_step = 1, 11
+    from_step, to_step = 1, 10
     if args.step:
         from_step = to_step = args.step
     if args.from_step:
@@ -163,8 +165,11 @@ def _run_pipeline(state, cfg, main_dir, video_folder, output_dir, dirs,
         cfg=cfg, main_dir=main_dir, video_folder=video_folder,
         output_dir=output_dir, dirs=dirs)
 
-    for step_num in range(from_step, to_step + 1):
-        step_name = STEP_NAMES[step_num - 1]
+    valid_steps = [s for s in VALID_STEP_NUMS
+                   if from_step <= s <= to_step]
+
+    for step_num in valid_steps:
+        step_name = STEP_NUM_TO_NAME[step_num]
         status = state.get_status(step_name)
 
         if status == "complete" and not force:
@@ -272,21 +277,37 @@ class _PipelineContext:
                 self.frame_remap = FrameRemap.load(remap_path)
 
     def _load_shortened_tracks(self):
-        """Load shortened tracks from HDF5 if not in memory."""
+        """Load shortened tracks from .slp if not in memory."""
         if self.shortened_tracks is None:
-            from sleap_pipeline.io_utils import load_hdf5_tracks
-            h5 = self.output_dir / "data" / "stitched_shortened_tracks.h5"
-            if h5.exists():
-                self.shortened_tracks, meta = load_hdf5_tracks(h5)
-                self.node_names = meta.get("node_names")
+            from sleap_pipeline.io_utils import labels_to_numpy, load_slp
+            slp = self.output_dir / "data" / "stitched_shortened_tracks.slp"
+            if slp.exists():
+                labels = load_slp(slp)
+                self.shortened_tracks, self.node_names = labels_to_numpy(labels)
+                self._shortened_labels = labels
+            else:
+                # Fallback to HDF5 for backwards compatibility
+                from sleap_pipeline.io_utils import load_hdf5_tracks
+                h5 = self.output_dir / "data" / "stitched_shortened_tracks.h5"
+                if h5.exists():
+                    self.shortened_tracks, meta = load_hdf5_tracks(h5)
+                    self.node_names = meta.get("node_names")
 
     def _load_full_tracks(self):
-        """Load full-length tracks from HDF5 if not in memory."""
+        """Load full-length tracks from .slp if not in memory."""
         if self.full_tracks is None:
-            from sleap_pipeline.io_utils import load_hdf5_tracks
-            h5 = self.output_dir / "data" / "full_length_tracks.h5"
-            if h5.exists():
-                self.full_tracks, _ = load_hdf5_tracks(h5)
+            from sleap_pipeline.io_utils import labels_to_numpy, load_slp
+            slp = self.output_dir / "data" / "full_length_tracks.slp"
+            if slp.exists():
+                labels = load_slp(slp)
+                self.full_tracks, _ = labels_to_numpy(labels)
+                self._full_labels = labels
+            else:
+                # Fallback to HDF5 for backwards compatibility
+                from sleap_pipeline.io_utils import load_hdf5_tracks
+                h5 = self.output_dir / "data" / "full_length_tracks.h5"
+                if h5.exists():
+                    self.full_tracks, _ = load_hdf5_tracks(h5)
 
     def _find_merged_video(self):
         if self.merged_video is None:
@@ -360,47 +381,41 @@ def _step04(ctx: _PipelineContext, state: PipelineState, **kw):
 
 
 def _step05(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step05_sleap_to_argos
+    from sleap_pipeline.steps import step05_stitch_merge
     ctx._find_slp_files()
+    ctx._find_merged_video()
     if not ctx.slp_files:
         raise RuntimeError("No .slp files found. Run Step 4 first.")
-    csvs = step05_sleap_to_argos.run(
-        ctx.slp_files, ctx.output_dir, ctx.cfg)
-    return [str(p) for p in csvs]
+    tracks, nodes, slp = step05_stitch_merge.run(
+        ctx.slp_files, ctx.output_dir, ctx.cfg,
+        video_path=ctx.merged_video)
+    ctx.shortened_tracks = tracks
+    ctx.node_names = nodes
+    return [str(slp)]
 
 
 def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step06_stitch_merge
-    ctx._find_slp_files()
-    if not ctx.slp_files:
-        raise RuntimeError("No .slp files found. Run Step 4 first.")
-    tracks, nodes, h5 = step06_stitch_merge.run(
-        ctx.slp_files, ctx.output_dir, ctx.cfg)
-    ctx.shortened_tracks = tracks
-    ctx.node_names = nodes
-    return [str(h5)]
-
-
-def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step07_reconstruct
+    from sleap_pipeline.steps import step06_reconstruct
     ctx._load_shortened_tracks()
     ctx._load_frame_remap()
     ctx._load_transform()
     ctx._find_merged_video()
     if ctx.shortened_tracks is None:
-        raise RuntimeError("No shortened tracks found. Run Step 6 first.")
+        raise RuntimeError("No shortened tracks found. Run Step 5 first.")
     if ctx.frame_remap is None:
         raise RuntimeError("No frame remap found. Run Step 3 first.")
-    full, h5 = step07_reconstruct.run(
+    suffix = kw.get("suffix", "")
+    full, slp = step06_reconstruct.run(
         ctx.shortened_tracks, ctx.node_names, ctx.frame_remap,
         ctx.output_dir, ctx.cfg,
-        transform=ctx.transform, merged_video=ctx.merged_video)
+        transform=ctx.transform, merged_video=ctx.merged_video,
+        suffix=suffix)
     ctx.full_tracks = full
-    return [str(h5)]
+    return [str(slp)]
 
 
-def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step08_metrics
+def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
+    from sleap_pipeline.steps import step07_metrics
     ctx._load_full_tracks()
     ctx._load_shortened_tracks()
     ctx._load_transform()
@@ -408,97 +423,129 @@ def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
 
     tracks = ctx.full_tracks if ctx.full_tracks is not None else ctx.shortened_tracks
     if tracks is None:
-        raise RuntimeError("No tracks found. Run Step 6 or 7 first.")
+        raise RuntimeError("No tracks found. Run Step 5 or 6 first.")
     ctx._find_merged_video()
     fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
 
-    step08_metrics.run(
+    step07_metrics.run(
         tracks, ctx.node_names, ctx.output_dir, ctx.cfg,
         ctx.transform, fps, ctx.zones, ctx.objects,
         merged_video=ctx.merged_video)
     return ["metrics + plots"]
 
 
-def _step09(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step09_visualization
+def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
+    from sleap_pipeline.steps import step08_visualization
     ctx._load_shortened_tracks()
     ctx._find_chunk_videos()
     if ctx.shortened_tracks is None:
-        raise RuntimeError("No shortened tracks found. Run Step 6 first.")
+        raise RuntimeError("No shortened tracks found. Run Step 5 first.")
     vid = ctx.chunk_videos[0] if ctx.chunk_videos else None
     if vid is None:
         raise RuntimeError("No video found for visualization.")
     fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
-    corrected, changes_made = step09_visualization.run(
-        ctx.shortened_tracks, ctx.node_names, vid,
-        ctx.output_dir, ctx.cfg, fps=fps)
+    slp_path = ctx.output_dir / "data" / "stitched_shortened_tracks.slp"
+
+    corrected, changes_made, corrected_frames = step08_visualization.run(
+        slp_path=slp_path,
+        video_path=vid,
+        output_dir=ctx.output_dir,
+        cfg=ctx.cfg,
+        node_names=ctx.node_names,
+        tracks=ctx.shortened_tracks,
+        fps=fps)
     ctx.shortened_tracks = corrected
 
     if changes_made:
         ctx.full_tracks = None
-        _prompt_regenerate(ctx, state)
+        _prompt_regenerate_post_edit(ctx, state)
 
     return ["interactive correction"]
 
 
-def _prompt_regenerate(ctx: _PipelineContext, state: PipelineState):
-    """Ask whether to regenerate downstream outputs after track corrections."""
+def _prompt_regenerate_post_edit(ctx: _PipelineContext, state: PipelineState):
+    """Ask whether to regenerate downstream outputs after track corrections.
+
+    Post-edit outputs are saved with '_post_edit' suffix so the original
+    pre-correction metrics and plots are preserved for comparison.
+    """
     from sleap_pipeline.terminal_ui import console
     console.print()
     from rich.panel import Panel
     console.print(Panel(
         "[bold yellow]Tracks were modified during correction.[/bold yellow]\n"
         "Downstream outputs (reconstruction, metrics, plots) are now stale.\n\n"
+        "[bold]Post-edit outputs will be saved alongside originals:[/bold]\n"
+        "  full_length_tracks_post_edit.slp\n"
+        "  metrics_perframe_post_edit.csv\n"
+        "  plots/post_edit/\n\n"
         "[bold]Options:[/bold]\n"
-        "  [green]y[/green] Regenerate now  (re-runs Steps 7-8)\n"
+        "  [green]y[/green] Regenerate now  (re-runs Steps 6-7 with _post_edit suffix)\n"
         "  [dim]n[/dim] Skip for now    (regenerate later with "
-        "--from-step 7 --to-step 8 --force)",
-        title="Track Correction", border_style="yellow", width=70))
+        "--from-step 6 --to-step 7 --force)",
+        title="Track Correction — Post-Edit", border_style="yellow", width=70))
 
     try:
-        answer = input("\nRegenerate downstream outputs now? [y/N]: ").strip().lower()
+        answer = input("\nRegenerate post-edit outputs now? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = "n"
 
     if answer in ("y", "yes"):
-        logging.info("Regenerating downstream outputs (Steps 7-8)...")
+        logging.info("Regenerating post-edit outputs (Steps 6-7)...")
         try:
-            state.mark_running(STEP_NAMES[6])
-            outputs_7 = _step07(ctx, state)
-            state.mark_complete(STEP_NAMES[6], outputs=outputs_7)
-            logging.info("Step 7 (reconstruct): complete")
+            # Step 6 with post_edit suffix
+            from sleap_pipeline.steps import step06_reconstruct
+            ctx._load_frame_remap()
+            ctx._load_transform()
+            ctx._find_merged_video()
+            full, slp = step06_reconstruct.run(
+                ctx.shortened_tracks, ctx.node_names, ctx.frame_remap,
+                ctx.output_dir, ctx.cfg,
+                transform=ctx.transform, merged_video=ctx.merged_video,
+                suffix="_post_edit")
+            ctx.full_tracks = full
+            logging.info("Step 6 (reconstruct post-edit): complete")
 
-            state.mark_running(STEP_NAMES[7])
-            outputs_8 = _step08(ctx, state)
-            state.mark_complete(STEP_NAMES[7], outputs=outputs_8)
-            logging.info("Step 8 (metrics): complete")
+            # Step 7 with post_edit suffix
+            from sleap_pipeline.steps import step07_metrics
+            ctx._load_analysis_config()
+            fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
+            step07_metrics.run(
+                ctx.full_tracks, ctx.node_names, ctx.output_dir, ctx.cfg,
+                ctx.transform, fps, ctx.zones, ctx.objects,
+                merged_video=ctx.merged_video,
+                suffix="_post_edit")
+            logging.info("Step 7 (metrics post-edit): complete")
 
-            console.print("\n[green]Steps 7-8 regenerated successfully.[/green]")
+            console.print(
+                "\n[green]Post-edit Steps 6-7 complete.[/green]\n"
+                "[dim]Compare pre- and post-edit outputs to assess "
+                "correction impact.[/dim]")
         except Exception as exc:
-            logging.error(f"Regeneration failed: {exc}")
+            logging.error(f"Post-edit regeneration failed: {exc}")
             console.print(f"\n[red]Regeneration failed: {exc}[/red]")
             console.print("[dim]You can retry later with: "
                           "--from-step 7 --to-step 8 --force[/dim]")
     else:
-        logging.info("Skipping downstream regeneration (user deferred).")
+        logging.info("Skipping post-edit regeneration (user deferred).")
         console.print("\n[dim]Skipped. When ready, regenerate with:[/dim]")
         console.print("[dim]  sleap-pipeline <main_dir> <video_folder> "
-                      "--from-step 7 --to-step 8 --force[/dim]")
+                      "--from-step 6 --to-step 7 --force[/dim]")
 
 
-def _step10(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step10_labelled_video
+def _step09(ctx: _PipelineContext, state: PipelineState, **kw):
+    from sleap_pipeline.steps import step09_labelled_video
     ctx._load_shortened_tracks()
     ctx._load_full_tracks()
     ctx._load_transform()
     ctx._find_chunk_videos()
     ctx._find_merged_video()
     if ctx.shortened_tracks is None:
-        raise RuntimeError("No shortened tracks found. Run Step 6 first.")
+        raise RuntimeError("No shortened tracks found. Run Step 5 first.")
     vid = ctx.chunk_videos[0] if ctx.chunk_videos else ctx.merged_video
     fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
     gen_full = ctx.cfg.get("pipeline", {}).get("generate_full_length_video", False)
-    outputs = step10_labelled_video.run(
+    outputs = step09_labelled_video.run(
         ctx.shortened_tracks, ctx.node_names, vid,
         ctx.output_dir, ctx.cfg, ctx.transform, fps,
         generate_full=gen_full,
@@ -507,18 +554,17 @@ def _step10(ctx: _PipelineContext, state: PipelineState, **kw):
     return [str(p) for p in outputs]
 
 
-def _step11(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step11_notebook
+def _step10(ctx: _PipelineContext, state: PipelineState, **kw):
+    from sleap_pipeline.steps import step10_notebook
     vid_id = ctx.video_folder.name if ctx.video_folder else ""
-    nb_path = step11_notebook.run(ctx.output_dir, ctx.cfg, vid_id=vid_id)
+    nb_path = step10_notebook.run(ctx.output_dir, ctx.cfg, vid_id=vid_id)
     return [str(nb_path)]
 
 
 # Register step functions
 STEP_FUNCS = {
-    1: _step01, 2: _step02, 3: _step03, 4: _step04,
-    5: _step05, 6: _step06, 7: _step07, 8: _step08,
-    9: _step09, 10: _step10, 11: _step11,
+    1: _step01, 2: _step02, 3: _step03, 4: _step04, 5: _step05,
+    6: _step06, 7: _step07, 8: _step08, 9: _step09, 10: _step10,
 }
 
 
@@ -583,8 +629,9 @@ def _list_variables(output_dir: Path, cfg: dict) -> int:
 def _validate(state, from_step, to_step) -> int:
     """Check prerequisites for the requested step range."""
     all_ok = True
-    for step_num in range(from_step, to_step + 1):
-        step_name = STEP_NAMES[step_num - 1]
+    for step_num in [s for s in VALID_STEP_NUMS
+                     if from_step <= s <= to_step]:
+        step_name = STEP_NUM_TO_NAME[step_num]
         missing = state.validate_prerequisites(step_name)
         status = state.get_status(step_name)
         if missing:
@@ -619,13 +666,13 @@ def _init_config() -> int:
 def _parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="sleap-pipeline",
-        description="End-to-end multi-animal tracking pipeline with SLEAP and Argos")
+        description="End-to-end multi-animal pose tracking pipeline with SLEAP")
     p.add_argument("main_dir", nargs="?",
                    help="Parent directory containing video folders")
     p.add_argument("video_folder", nargs="?",
                    help="Video folder name within main_dir")
     p.add_argument("--step", type=int, metavar="N",
-                   help="Run only step N (1-11)")
+                   help="Run only step N (1-10)")
     p.add_argument("--from-step", type=int, metavar="N",
                    help="Start from step N")
     p.add_argument("--to-step", type=int, metavar="N",

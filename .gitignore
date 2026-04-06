@@ -36,3 +36,10 @@ CLAUDE.md
 src/sleap_pipeline/argos/_motion_detect_cy.c
 src/sleap_pipeline/argos/_motion_detect_cy.cpython-312-x86_64-linux-gnu.so
 src/sleap_pipeline/argos/_motion_detect_cy.pyx
+
+# Bun and qmd files
+node_modules/
+bun.lock
+index.ts
+package.json
+tsconfig.json

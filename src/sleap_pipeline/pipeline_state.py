@@ -7,20 +7,27 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
-# Canonical step names in execution order
+# Canonical step names in execution order (10 steps)
 STEP_NAMES: List[str] = [
     "step01_roi_selection",
     "step02_merge_crop",
     "step03_motion_detect",
     "step04_sleap_inference",
-    "step05_sleap_to_argos",
-    "step06_stitch_merge",
-    "step07_reconstruct",
-    "step08_metrics",
-    "step09_visualization",
-    "step10_labelled_video",
-    "step11_notebook",
+    "step05_stitch_merge",
+    "step06_reconstruct",
+    "step07_metrics",
+    "step08_visualization",
+    "step09_labelled_video",
+    "step10_notebook",
 ]
+
+# Map step number -> step name
+STEP_NUM_TO_NAME: Dict[int, str] = {
+    i + 1: name for i, name in enumerate(STEP_NAMES)
+}
+
+# Valid step numbers (for iteration)
+VALID_STEP_NUMS: List[int] = list(range(1, 11))
 
 VALID_STATUSES = {"pending", "running", "complete", "failed", "skipped"}
 
@@ -132,9 +139,9 @@ class PipelineState:
         from sleap_pipeline.terminal_ui import print_status_table
         print_status_table(self)
         # Also log plain text for the file handler
-        for i, name in enumerate(STEP_NAMES, 1):
+        for step_num, name in zip(VALID_STEP_NUMS, STEP_NAMES):
             status = self.get_status(name)
-            logging.info(f"  Step {i:02d}: {name:30s}  ({status})")
+            logging.info(f"  Step {step_num:02d}: {name:30s}  ({status})")
 
     # ── Prerequisites ───────────────────────────────────────────────────────
 

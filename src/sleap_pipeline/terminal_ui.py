@@ -57,9 +57,9 @@ def pipeline_banner(version: str, session: str, output_dir, from_step: int,
 
 STEP_SHORT_NAMES = {
     1: "ROI Selection", 2: "Merge+Crop", 3: "Motion Detect",
-    4: "SLEAP Inference", 5: "SLP\u2192Argos", 6: "Stitch+Merge",
-    7: "Reconstruct", 8: "Metrics+Plots", 9: "Track Correction",
-    10: "Labelled Video", 11: "Notebook",
+    4: "SLEAP Inference", 5: "Stitch+Merge",
+    6: "Reconstruct", 7: "Metrics+Plots", 8: "Track Review",
+    9: "Labelled Video", 10: "Notebook",
 }
 
 
@@ -116,7 +116,7 @@ _STATUS_STYLE = {
 
 def print_status_table(state) -> None:
     """Render a rich Table showing all pipeline steps and their status."""
-    from sleap_pipeline.pipeline_state import STEP_NAMES
+    from sleap_pipeline.pipeline_state import STEP_NAMES, VALID_STEP_NUMS
 
     table = Table(title="Pipeline Status", show_header=True,
                   header_style="bold", border_style="dim",
@@ -126,11 +126,11 @@ def print_status_table(state) -> None:
     table.add_column("", width=3, justify="center")  # icon
     table.add_column("Status", width=12, justify="center")
 
-    for i, name in enumerate(STEP_NAMES, 1):
+    for step_num, name in zip(VALID_STEP_NUMS, STEP_NAMES):
         status = state.get_status(name)
         icon, styled = _STATUS_STYLE.get(status, ("?", status))
-        short = STEP_SHORT_NAMES.get(i, name)
-        table.add_row(str(i), short, icon, styled)
+        short = STEP_SHORT_NAMES.get(step_num, name)
+        table.add_row(str(step_num), short, icon, styled)
 
     console.print(table)
 

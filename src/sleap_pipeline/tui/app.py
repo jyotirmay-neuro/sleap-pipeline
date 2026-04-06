@@ -12,7 +12,9 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
 from sleap_pipeline import __version__
-from sleap_pipeline.pipeline_state import STEP_NAMES, PipelineState
+from sleap_pipeline.pipeline_state import (
+    STEP_NAMES, STEP_NUM_TO_NAME, VALID_STEP_NUMS, PipelineState,
+)
 from sleap_pipeline.run_manager import RunManager
 from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES, format_duration
 from sleap_pipeline.tui.commands import (
@@ -201,8 +203,8 @@ class PipelineApp(App):
                 log_view.write(
                     f"[green]Restored run {cmd.run_id} for "
                     f"step {step_num}.[/green]")
-                self.state.reset_step(STEP_NAMES[step_num - 1])
-                self.state.mark_complete(STEP_NAMES[step_num - 1])
+                self.state.reset_step(STEP_NUM_TO_NAME[step_num])
+                self.state.mark_complete(STEP_NUM_TO_NAME[step_num])
                 self._refresh_sidebar()
             else:
                 log_view.write(
@@ -212,7 +214,7 @@ class PipelineApp(App):
             for step_num in cmd.steps:
                 run_id = self.run_manager.remove_step_output(step_num)
                 if run_id:
-                    self.state.reset_step(STEP_NAMES[step_num - 1])
+                    self.state.reset_step(STEP_NUM_TO_NAME[step_num])
                     log_view.write(
                         f"[yellow]Step {step_num} output archived "
                         f"as {run_id}.[/yellow]")
@@ -230,7 +232,7 @@ class PipelineApp(App):
             if cmd.action == "repeat":
                 for s in cmd.steps:
                     self.run_manager.archive_step_output(s)
-                    self.state.reset_step(STEP_NAMES[s - 1])
+                    self.state.reset_step(STEP_NUM_TO_NAME[s])
                 self._refresh_sidebar()
             self._run_steps(cmd.steps, cmd.force or cmd.action == "repeat")
 
@@ -244,81 +246,82 @@ class PipelineApp(App):
         self._running = True
         self._cancel_requested = False
 
-        log_view = self.query_one("#log-view", RichLog)
-        progress = self.query_one("#progress-bar", ProgressDisplay)
+        try:
+            log_view = self.query_one("#log-view", RichLog)
+            progress = self.query_one("#progress-bar", ProgressDisplay)
 
-        # Create or reuse context
-        if self._ctx is None:
-            self._ctx = _PipelineContext(
-                cfg=self.cfg, main_dir=self.main_dir,
-                video_folder=self.video_folder,
-                output_dir=self.output_dir, dirs=self.dirs)
+            # Create or reuse context
+            if self._ctx is None:
+                self._ctx = _PipelineContext(
+                    cfg=self.cfg, main_dir=self.main_dir,
+                    video_folder=self.video_folder,
+                    output_dir=self.output_dir, dirs=self.dirs)
 
-        ctx = self._ctx
+            ctx = self._ctx
 
-        for step_num in steps:
-            if self._cancel_requested:
+            for step_num in steps:
+                if self._cancel_requested:
+                    self.call_from_thread(
+                        log_view.write,
+                        "[yellow]Cancelled by user.[/yellow]")
+                    break
+
+                step_name = STEP_NUM_TO_NAME[step_num]
+                status = self.state.get_status(step_name)
+                short = STEP_SHORT_NAMES.get(step_num, step_name)
+
+                if status == "complete" and not force:
+                    self.call_from_thread(
+                        log_view.write,
+                        f"[dim]Step {step_num} ({short}): already complete, "
+                        f"skipping[/dim]")
+                    continue
+
+                # Prerequisites
+                missing = self.state.validate_prerequisites(step_name)
+                if missing and not force:
+                    self.call_from_thread(
+                        log_view.write,
+                        f"[red]Step {step_num}: prerequisites not met: "
+                        f"{', '.join(missing)}[/red]")
+                    break
+
                 self.call_from_thread(
                     log_view.write,
-                    "[yellow]Cancelled by user.[/yellow]")
-                break
-
-            step_name = STEP_NAMES[step_num - 1]
-            status = self.state.get_status(step_name)
-            short = STEP_SHORT_NAMES.get(step_num, step_name)
-
-            if status == "complete" and not force:
-                self.call_from_thread(
-                    log_view.write,
-                    f"[dim]Step {step_num} ({short}): already complete, "
-                    f"skipping[/dim]")
-                continue
-
-            # Prerequisites
-            missing = self.state.validate_prerequisites(step_name)
-            if missing and not force:
-                self.call_from_thread(
-                    log_view.write,
-                    f"[red]Step {step_num}: prerequisites not met: "
-                    f"{', '.join(missing)}[/red]")
-                break
-
-            self.call_from_thread(
-                log_view.write,
-                f"\n[bold cyan]Step {step_num}: {short}[/bold cyan]")
-            self.state.mark_running(step_name)
-            self.call_from_thread(self._refresh_sidebar)
-
-            t0 = time.time()
-            try:
-                # For step 4, provide a progress callback
-                kwargs = {}
-                if step_num == 4:
-                    kwargs["progress_callback"] = \
-                        lambda line: self._on_sleap_line(line, progress)
-
-                outputs = run_step(ctx, self.state, step_num, **kwargs)
-                elapsed = time.time() - t0
-                self.state.mark_complete(step_name, outputs=outputs)
-                self.call_from_thread(
-                    log_view.write,
-                    f"[green]\u2713 Step {step_num} ({short}) completed in "
-                    f"{format_duration(elapsed)}[/green]")
-
-            except Exception as exc:
-                elapsed = time.time() - t0
-                self.state.mark_failed(step_name, str(exc))
-                self.call_from_thread(
-                    log_view.write,
-                    f"[red]\u2717 Step {step_num} ({short}) FAILED after "
-                    f"{format_duration(elapsed)}: {exc}[/red]")
-                logging.error(traceback.format_exc())
-                break
-            finally:
-                self.call_from_thread(progress.hide)
+                    f"\n[bold cyan]Step {step_num}: {short}[/bold cyan]")
+                self.state.mark_running(step_name)
                 self.call_from_thread(self._refresh_sidebar)
 
-        self._running = False
+                t0 = time.time()
+                try:
+                    # For step 4, provide a progress callback
+                    kwargs = {}
+                    if step_num == 4:
+                        kwargs["progress_callback"] = \
+                            lambda line: self._on_sleap_line(line, progress)
+
+                    outputs = run_step(ctx, self.state, step_num, **kwargs)
+                    elapsed = time.time() - t0
+                    self.state.mark_complete(step_name, outputs=outputs)
+                    self.call_from_thread(
+                        log_view.write,
+                        f"[green]\u2713 Step {step_num} ({short}) completed in "
+                        f"{format_duration(elapsed)}[/green]")
+
+                except Exception as exc:
+                    elapsed = time.time() - t0
+                    self.state.mark_failed(step_name, str(exc))
+                    self.call_from_thread(
+                        log_view.write,
+                        f"[red]\u2717 Step {step_num} ({short}) FAILED after "
+                        f"{format_duration(elapsed)}: {exc}[/red]")
+                    logging.error(traceback.format_exc())
+                    break
+                finally:
+                    self.call_from_thread(progress.hide)
+                    self.call_from_thread(self._refresh_sidebar)
+        finally:
+            self._running = False
 
     def _on_sleap_line(self, line: str, progress: ProgressDisplay) -> None:
         """Callback for SLEAP inference progress lines."""

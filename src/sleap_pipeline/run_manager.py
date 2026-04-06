@@ -20,17 +20,16 @@ STEP_OUTPUTS: Dict[int, List[str]] = {
     3:  ["videos/motion_shortened_*", "data/frame_remap.json"],
     4:  ["sleap_predictions/chunk_*.predictions.slp",
          "logs/chunk_*_sleap.log"],
-    5:  ["argos_csv/chunk_*_tracks.csv"],
-    6:  ["data/stitched_shortened_tracks.h5"],
-    7:  ["data/full_length_tracks.h5"],
-    8:  ["data/metrics_perframe.csv", "data/metrics_rolling.csv",
+    5:  ["data/stitched_shortened_tracks.slp"],
+    6:  ["data/full_length_tracks.slp"],
+    7:  ["data/metrics_perframe.csv", "data/metrics_rolling.csv",
          "data/metrics_cumulative.csv", "data/session_summary.csv",
          "data/interanimal_metrics.csv", "data/zone_transitions.csv",
          "plots/"],
-    9:  ["data/stitched_shortened_tracks.h5",
-         "data/stitched_shortened_tracks_backup.h5"],
-    10: ["videos/labelled_shortened.mp4", "videos/labelled_full.mp4"],
-    11: [],  # notebook name varies — handled specially
+    8:  ["data/stitched_shortened_tracks.slp",
+         "data/stitched_shortened_tracks_backup.slp"],
+    9:  ["videos/labelled_shortened.mp4", "videos/labelled_full.mp4"],
+    10: [],  # notebook name varies — handled specially
 }
 
 MANIFEST_FILENAME = "run_manifest.json"

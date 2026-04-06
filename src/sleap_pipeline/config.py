@@ -134,12 +134,12 @@ DEFAULTS: dict = {
         "interanimal": [],
         "plots": [],
     },
-    # Step 9: Interactive Visualization (Argos-inspired breakpoint detection)
+    # Step 9: Interactive Track Review & Correction
     "visualization": {
         "backend": "napari",
-        "swap_detection_window": 50,
         "outlier_jump_threshold_px": 200,
         "jump_max_frame_gap": 5,
+        "trail_length": 50,
     },
     # Step 10: Labelled Video
     "labelled_video": {
