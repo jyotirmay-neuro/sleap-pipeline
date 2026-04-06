@@ -8,6 +8,7 @@ from pathlib import Path
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.worker import WorkerState
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
@@ -103,10 +104,18 @@ class PipelineApp(App):
         self.cfg = cfg
         self.state = state
         self.run_manager = RunManager(output_dir)
-        self._running = False
         self._cancel_requested = False
+        self._current_step_name = None
         # Pipeline context — created lazily
         self._ctx = None
+
+    @property
+    def _running(self) -> bool:
+        """True if a pipeline worker is actively running."""
+        return any(
+            w.group == "pipeline" and w.state in (WorkerState.PENDING, WorkerState.RUNNING)
+            for w in self.workers
+        )
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -243,7 +252,6 @@ class PipelineApp(App):
         """Execute pipeline steps in a background thread."""
         from sleap_pipeline.cli import _PipelineContext, run_step
 
-        self._running = True
         self._cancel_requested = False
 
         try:
@@ -289,6 +297,7 @@ class PipelineApp(App):
                 self.call_from_thread(
                     log_view.write,
                     f"\n[bold cyan]Step {step_num}: {short}[/bold cyan]")
+                self._current_step_name = step_name
                 self.state.mark_running(step_name)
                 self.call_from_thread(self._refresh_sidebar)
 
@@ -321,7 +330,7 @@ class PipelineApp(App):
                     self.call_from_thread(progress.hide)
                     self.call_from_thread(self._refresh_sidebar)
         finally:
-            self._running = False
+            self._current_step_name = None
 
     def _on_sleap_line(self, line: str, progress: ProgressDisplay) -> None:
         """Callback for SLEAP inference progress lines."""
@@ -361,8 +370,14 @@ class PipelineApp(App):
     def action_cancel_step(self) -> None:
         if self._running:
             self._cancel_requested = True
+            if self._current_step_name:
+                self.state.mark_failed(
+                    self._current_step_name, "Cancelled by user")
+                self._current_step_name = None
+            self.workers.cancel_group(self, "pipeline")
             log_view = self.query_one("#log-view", RichLog)
-            log_view.write("[yellow]Cancel requested...[/yellow]")
+            log_view.write("[yellow]Cancelled.[/yellow]")
+            self._refresh_sidebar()
         else:
             self.exit()
 
