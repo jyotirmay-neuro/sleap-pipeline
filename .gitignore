@@ -31,6 +31,7 @@ Thumbs.db
 # Claude Code — local dev context, do not share
 CLAUDE.md
 .claude/commands/
+.claude/
 .claude.json
 
 # Cython built file
