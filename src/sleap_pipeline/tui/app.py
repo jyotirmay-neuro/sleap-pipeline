@@ -32,6 +32,9 @@ from sleap_pipeline.tui.config_editor import (
 )
 from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
 
+# Steps that launch napari and must run on the main thread (not a worker).
+_GUI_STEPS = {1, 8}
+
 
 # ── Logging handler that writes to the RichLog widget ──────────────────────
 
@@ -324,7 +327,11 @@ class PipelineApp(App):
                     self.run_manager.archive_step_output(s)
                     self.state.reset_step(STEP_NUM_TO_NAME[s])
                 self._refresh_sidebar()
-            self._run_steps(cmd.steps, cmd.force or cmd.action == "repeat")
+            force = cmd.force or cmd.action == "repeat"
+            if any(s in _GUI_STEPS for s in cmd.steps):
+                self._run_steps_with_gui(cmd.steps, force)
+            else:
+                self._run_steps(cmd.steps, force)
 
     # ── Step execution (background worker) ─────────────────────────────
 
@@ -438,6 +445,83 @@ class PipelineApp(App):
                     self.call_from_thread(self._refresh_sidebar)
         finally:
             self._current_step_name = None
+
+    def _run_steps_with_gui(self, steps: list, force: bool) -> None:
+        """Run a step list that contains napari GUI steps.
+
+        Suspends the TUI so napari can own the main thread / Qt event loop.
+        Non-GUI steps in the same batch also run synchronously while suspended
+        (terminal output only — the TUI resumes when the batch finishes).
+        """
+        from sleap_pipeline.cli import _PipelineContext, run_step
+
+        if self._ctx is None:
+            self._ctx = _PipelineContext(
+                cfg=self.cfg, main_dir=self.main_dir,
+                video_folder=self.video_folder,
+                output_dir=self.output_dir, dirs=self.dirs)
+        ctx = self._ctx
+        log_view = self.query_one("#log-view", RichLog)
+
+        log_view.write(
+            "[dim]Suspending TUI for napari GUI step(s)…[/dim]")
+
+        with self.suspend():
+            for step_num in steps:
+                step_name = STEP_NUM_TO_NAME[step_num]
+                status = self.state.get_status(step_name)
+                short = STEP_SHORT_NAMES.get(step_num, step_name)
+
+                if status == "complete" and not force:
+                    print(f"  Step {step_num} ({short}): already complete, "
+                          f"skipping")
+                    continue
+
+                missing = self.state.validate_prerequisites(step_name)
+                if missing and not force:
+                    print(f"  Step {step_num}: prerequisites not met: "
+                          f"{', '.join(missing)}")
+                    break
+
+                cfg_errors = validate_step_config(step_num, self.cfg)
+                if cfg_errors:
+                    print(f"  Step {step_num}: config validation failed:")
+                    for err in cfg_errors:
+                        print(f"    - {err}")
+                    break
+
+                print(f"\n  Step {step_num}: {short}")
+                self._current_step_name = step_name
+                self.state.mark_running(step_name)
+                t0 = time.time()
+
+                try:
+                    outputs = run_step(ctx, self.state, step_num)
+                    elapsed = time.time() - t0
+                    complete_kwargs = dict(outputs=outputs)
+                    if self.config_mgr:
+                        complete_kwargs.update(
+                            config_snapshot=self.config_mgr.active_snapshot_id,
+                            config_hash=self.config_mgr.active_config_hash,
+                            config_values=get_step_config_values(
+                                step_num, self.cfg),
+                        )
+                    self.state.mark_complete(step_name, **complete_kwargs)
+                    print(f"  \u2713 Step {step_num} ({short}) completed in "
+                          f"{format_duration(elapsed)}")
+                except Exception as exc:
+                    elapsed = time.time() - t0
+                    self.state.mark_failed(step_name, str(exc))
+                    print(f"  \u2717 Step {step_num} ({short}) FAILED after "
+                          f"{format_duration(elapsed)}: {exc}")
+                    logging.error(traceback.format_exc())
+                    break
+                finally:
+                    self._current_step_name = None
+
+        # TUI has resumed — sync the sidebar
+        self._refresh_sidebar()
+        log_view.write("[dim]TUI resumed.[/dim]")
 
     def _on_sleap_line(self, line: str, progress: ProgressDisplay) -> None:
         """Callback for SLEAP inference progress lines."""
