@@ -442,53 +442,33 @@ class PipelineApp(App):
     # ── Actions ────────────────────────────────────────────────────────
 
     def _open_config(self) -> None:
-        """Open the config in an external editor using App.suspend().
+        """Show the config path and reload after the user edits it.
 
-        suspend() saves and restores the terminal state so the
-        external process cannot corrupt Textual's raw/mouse-tracking
-        mode — which otherwise causes garbled "random characters".
+        Does NOT launch an external process — on some terminal setups
+        (e.g. Git Bash / mintty on Windows) any subprocess or
+        os.startfile() call corrupts Textual's terminal mode.
         """
-        import os
-        import platform
-        import subprocess
-
         log_view = self.query_one("#log-view", RichLog)
         cfg_path = self.config_mgr.base_config_path
         self.config_mgr.ensure_base_config()
 
-        try:
-            with self.suspend():
-                if platform.system() == "Windows":
-                    os.startfile(str(cfg_path))
-                elif platform.system() == "Darwin":
-                    subprocess.Popen(["open", str(cfg_path)])
-                else:
-                    editor = os.environ.get("EDITOR", "nano")
-                    subprocess.Popen([editor, str(cfg_path)])
-                # Give the OS a moment to launch the editor
-                import time
-                time.sleep(0.5)
-        except Exception as exc:
-            log_view.write(
-                f"[red]Could not open editor: {exc}[/red]\n"
-                f"Config is at: {cfg_path}")
-            return
-
         log_view.write(
-            f"Opened [bold]{cfg_path.name}[/bold] in editor.\n"
-            f"[dim]Path: {cfg_path}[/dim]")
+            f"[bold cyan]Config file:[/bold cyan]\n"
+            f"  {cfg_path}\n\n"
+            f"[dim]Open this file in your editor, save it, then type "
+            f"[bold]config[/bold] again to reload.[/dim]")
 
-        # Snapshot if changed and reload
+        # Reload and snapshot if changed since last load
         new_snap = self.config_mgr.snapshot_if_changed()
         if new_snap:
             self.cfg = self.config_mgr.load_active()
             log_view.write(
-                f"[green]Config saved as snapshot: {new_snap}[/green]")
+                f"[green]Config changed — saved as snapshot: "
+                f"{new_snap}[/green]")
             if self._ctx:
                 self._ctx.cfg = self.cfg
         else:
             self.cfg = self.config_mgr.load_active()
-            log_view.write("[dim]Config reloaded (no changes).[/dim]")
         self.sub_title = self._build_subtitle()
 
     def _refresh_sidebar(self) -> None:
