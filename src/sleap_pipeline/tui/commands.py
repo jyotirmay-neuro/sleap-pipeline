@@ -142,7 +142,16 @@ def open_config(config_mgr: ConfigManager) -> str:
     # Open in system editor
     try:
         if platform.system() == "Windows":
-            os.startfile(str(cfg_path))
+            # Use 'cmd /c start' instead of os.startfile() to avoid
+            # ShellExecuteW sending escape sequences that corrupt the
+            # Textual TUI terminal.
+            subprocess.Popen(
+                ["cmd", "/c", "start", "", str(cfg_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
         elif platform.system() == "Darwin":
             subprocess.Popen(["open", str(cfg_path)])
         else:

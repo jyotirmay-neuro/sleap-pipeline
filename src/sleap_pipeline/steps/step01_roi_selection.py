@@ -10,6 +10,8 @@ Saves results to ``analysis_config.json`` in the output directory.
 
 import json
 import logging
+import signal
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -68,7 +70,7 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
     print("3. In 'Crop Region' layer, draw ONE rectangle for the crop area.")
     print("4. Close napari when done.\n")
 
-    napari.run()
+    _run_napari()
 
     _save_config(cfg_path, zones_layer.data, objects_layer.data,
                  crop_layer.data, fps, img_w, img_h)
@@ -82,6 +84,20 @@ def load_config(config_path: Path) -> dict:
 
 
 # ── Internal helpers ────────────────────────────────────────────────────────
+
+def _run_napari():
+    """Start napari event loop, handling non-main-thread case (e.g. TUI)."""
+    import napari
+    if threading.current_thread() is threading.main_thread():
+        napari.run()
+        return
+    _orig = signal.set_wakeup_fd
+    signal.set_wakeup_fd = lambda *a, **kw: -1
+    try:
+        napari.run()
+    finally:
+        signal.set_wakeup_fd = _orig
+
 
 def _read_first_frame(video_path: Path):
     cap = cv2.VideoCapture(str(video_path))

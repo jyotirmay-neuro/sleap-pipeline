@@ -18,6 +18,8 @@ Breakpoint navigation concept adapted from Argos review tool
 """
 
 import logging
+import signal
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -226,6 +228,24 @@ class TrackAnalyzer:
     @property
     def n_swaps(self) -> int:
         return len(self._swap_frames)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _run_napari():
+    """Start napari event loop, handling non-main-thread case (e.g. TUI)."""
+    import napari
+    if threading.current_thread() is threading.main_thread():
+        napari.run()
+        return
+    _orig = signal.set_wakeup_fd
+    signal.set_wakeup_fd = lambda *a, **kw: -1
+    try:
+        napari.run()
+    finally:
+        signal.set_wakeup_fd = _orig
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +563,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     print("  Ctrl+T = quick swap, Ctrl+Z = undo, Ctrl+S = save")
     print("  Close napari when done.\n")
 
-    napari.run()
+    _run_napari()
 
     # Determine what changed
     from sleap_pipeline.steps.step08_slp_bridge import get_corrected_frame_set
