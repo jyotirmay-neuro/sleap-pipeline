@@ -82,7 +82,6 @@ def make_output_dirs(base: Path) -> dict:
         "config": base / "config",
         "logs": base / "logs",
         "sleap_predictions": base / "sleap_predictions",
-        "argos_csv": base / "argos_csv",
     }
     for d in dirs.values():
         d.mkdir(parents=True, exist_ok=True)

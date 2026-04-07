@@ -36,9 +36,14 @@ except pytesseract.TesseractNotFoundError:
 
 logger = logging.getLogger(__name__)
 
-# Regex for yyyy-mm-dd hh:mm:ss (with flexible separators)
+# Regex for yyyy-mm-dd hh:mm:ss (with flexible separators).
+# Date separators: - / .
+# Time separators: : .   (OCR often misreads colons as periods)
+# The date-time gap accepts any whitespace OR a single separator character
+# to handle OCR merging the space into a digit/punctuation.
 _TS_PATTERN = re.compile(
-    r"(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})"
+    r"(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})"
+    r"[\s/\-.:]+(\d{1,2})[:.]+(\d{2})[:.]+(\d{2})"
 )
 
 
@@ -58,27 +63,33 @@ def _extract_roi(frame: np.ndarray, roi_w: int = 600, roi_h: int = 400
 def _preprocess_for_ocr(roi: np.ndarray) -> np.ndarray:
     """Convert ROI to high-contrast grayscale for Tesseract.
 
-    Assumes white/light text on a dark background (common for overlaid
-    timestamps).  If the mean pixel value is high (light background),
-    the image is inverted so that text becomes dark on white — which is
-    what Tesseract expects.
+    Optimised for computer-generated timestamp overlays (clean, fixed-
+    width font with consistent contrast).  Uses global Otsu thresholding
+    instead of adaptive — adaptive creates too much noise on the mostly-
+    uniform dark backgrounds typical of camera overlays.
     """
     if roi.ndim == 3:
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     else:
         gray = roi.copy()
 
-    # Upscale for better OCR accuracy on small text
-    gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    # Upscale 3× for better glyph separation on small text
+    gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
 
-    # Adaptive threshold to handle varying backgrounds
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY, 31, 10)
+    # Light blur to smooth upscale artefacts before thresholding
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
 
-    # If text is light on dark, invert so Tesseract sees dark-on-white
+    # If text is light on dark (mean < 128), invert first so Otsu sees
+    # dark text on white — its expected input distribution.
     if np.mean(gray) < 128:
-        binary = cv2.bitwise_not(binary)
+        gray = cv2.bitwise_not(gray)
+
+    # Otsu global threshold — ideal for bimodal (text vs background)
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+
+    # Morphological close to fill small gaps inside characters
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
 
     return binary
 
@@ -97,8 +108,10 @@ def _ocr_timestamp(frame: np.ndarray, roi_w: int, roi_h: int
     roi = _extract_roi(frame, roi_w, roi_h)
     processed = _preprocess_for_ocr(roi)
 
-    # Tesseract config: treat as single line, digits + separators only
-    custom_cfg = r"--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789-/.: "
+    # Tesseract config: PSM 7 = single text line (better than PSM 6 for
+    # a single timestamp string).  Whitelist restricted to digits +
+    # common date/time separators.
+    custom_cfg = r"--oem 3 --psm 7 -c tessedit_char_whitelist=0123456789-/.: "
     raw = pytesseract.image_to_string(processed, config=custom_cfg).strip()
 
     match = _TS_PATTERN.search(raw)

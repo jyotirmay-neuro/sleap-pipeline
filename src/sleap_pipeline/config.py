@@ -307,6 +307,7 @@ class ConfigManager:
         when the config was just created from defaults (meaning the
         user should be prompted to review it).
         """
+        self._cleanup_editor_backups()
         if self._base_path.exists():
             cfg = self._load_yaml(self._base_path)
             return cfg, False
@@ -481,6 +482,7 @@ class ConfigManager:
             yaml.dump(user_layer, fh,
                       default_flow_style=False, sort_keys=False)
         self._cfg = None  # force reload on next access
+        self._cleanup_editor_backups()
         logging.info(f"Base config written to {self._base_path}")
 
     # ── Internals ──────────────────────────────────────────────────────
@@ -499,6 +501,19 @@ class ConfigManager:
         with open(path) as fh:
             user = yaml.safe_load(fh) or {}
         return _deep_merge(DEFAULTS, user)
+
+    def _cleanup_editor_backups(self) -> None:
+        """Remove ``.save`` / ``.save.N`` backup files left by text editors."""
+        if not self._base_path.parent.exists():
+            return
+        stem = self._base_path.name          # pipeline_config.yaml
+        for f in self._base_path.parent.iterdir():
+            if f.name.startswith(stem + ".save"):
+                try:
+                    f.unlink()
+                    logging.debug(f"Removed editor backup: {f.name}")
+                except OSError:
+                    pass
 
     @staticmethod
     def _write_defaults_yaml(path: Path) -> None:
