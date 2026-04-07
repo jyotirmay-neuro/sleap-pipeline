@@ -645,6 +645,29 @@ def format_section_help(section: str) -> str:
 # Width budget: sidebar is 64 chars, minus 2 padding = 62 usable.
 _WIDTH = 58  # key + dots + value area
 
+# Section-level descriptions for the sidebar header
+_SECTION_DESC: Dict[str, str] = {
+    "tracking": "Animal count, skeleton nodes, FPS",
+    "pipeline": "CPU workers, full-length video toggle",
+    "output": "Accepted video file extensions",
+    "arena": "Crop region, padding, reference frame",
+    "video_merge": "Chunk merging: audio, min file size",
+    "crop_merge": "Cropped output: codec, quality, audio",
+    "timestamp_validation": "OCR timestamp extraction & drift check",
+    "motion_detection": "Frame-diff motion gating & chunking",
+    "sleap_inference": "SLEAP model paths, device, tracking",
+    "chunk_matching": "Cross-chunk animal ID harmonization",
+    "stitching": "Fragment linking: gap, distance, heading",
+    "interpolation": "NaN gap linear interpolation limit",
+    "metrics": "Velocity, zones, immobility, accustomisation",
+    "trajectory_similarity": "Trajectory comparison & trail overlap",
+    "plot_style": "Plot DPI, fonts, colours, line widths",
+    "colours": "Hex colour palettes for tracks/zones/objects",
+    "custom_metrics": "User-defined formulas & custom plots",
+    "visualization": "Track review: jump detection, trails",
+    "labelled_video": "Overlay video: trails, nodes, codec",
+}
+
 
 def _fmt_value(val) -> str:
     """Format a config value for sidebar display, truncated."""
@@ -667,26 +690,44 @@ def render_config_markup(
 ) -> str:
     """Return Rich markup string showing all config sections and values."""
     changed_keys = changed_keys or set()
-    lines: List[str] = ["[bold cyan]CONFIG EDITOR[/bold cyan]", ""]
+    lines: List[str] = [
+        "[bold cyan]CONFIG EDITOR[/bold cyan]",
+        "[dim]sect.key: val | sect.key | done[/dim]",
+        "",
+    ]
 
     for section, sub_defaults in DEFAULTS.items():
         if not isinstance(sub_defaults, dict):
             continue
+
+        # ── Section header: name + description + steps ──
         steps = _STEP_USAGE.get(section, [])
         step_tag = (
-            f" [dim](step {','.join(str(s) for s in steps)})[/dim]"
+            f"step {','.join(str(s) for s in steps)}"
             if steps else ""
         )
-        lines.append(f"[bold cyan][{section}][/bold cyan]{step_tag}")
+        desc = _SECTION_DESC.get(section, "")
+
+        # Bold section name on its own line
+        lines.append(f"[bold reverse cyan] {section} [/bold reverse cyan]")
+        # Description + steps on next line
+        if desc and step_tag:
+            lines.append(f"  [italic]{desc}[/italic]  [dim]({step_tag})[/dim]")
+        elif desc:
+            lines.append(f"  [italic]{desc}[/italic]")
+        elif step_tag:
+            lines.append(f"  [dim]({step_tag})[/dim]")
 
         sub_cfg = cfg.get(section, {})
         if not isinstance(sub_cfg, dict):
+            lines.append("")
             continue
 
         for key, default_val in sub_defaults.items():
             dotkey = f"{section}.{key}"
             val = sub_cfg.get(key, default_val)
             val_str = _fmt_value(val)
+            meta = CONFIG_METADATA.get(dotkey)
 
             # Determine markers
             is_changed = dotkey in changed_keys
@@ -716,10 +757,18 @@ def render_config_markup(
             elif is_required_unset:
                 val_markup = f"[red]{val_str} ![/red]"
             else:
-                val_markup = f"[dim]{val_str}[/dim]"
+                val_markup = val_str
 
+            # Key-value line
             lines.append(
-                f"  {key_display} [dim]{dots}[/dim] {val_markup}")
+                f"  [bold]{key_display}[/bold] [dim]{dots}[/dim] {val_markup}")
+
+            # Short inline description below the key
+            if meta and meta.get("description"):
+                short_desc = meta["description"]
+                if len(short_desc) > 54:
+                    short_desc = short_desc[:53] + "\u2026"
+                lines.append(f"    [dim italic]{short_desc}[/dim italic]")
 
         lines.append("")  # blank between sections
 
