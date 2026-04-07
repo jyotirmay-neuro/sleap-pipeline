@@ -152,6 +152,16 @@ class PipelineApp(App):
 
         log_view = self.query_one("#log-view", RichLog)
 
+        # Remove pre-existing console/stream handlers — they write
+        # escape sequences to stderr which Textual is controlling,
+        # causing garbled "random characters" in the terminal.
+        # Keep only FileHandlers; everything else (RichHandler,
+        # StreamHandler, etc.) must go before the TUI takes over.
+        for lg in (logging.getLogger(), logging.getLogger("sleap_pipeline")):
+            for h in lg.handlers[:]:
+                if not isinstance(h, logging.FileHandler):
+                    lg.removeHandler(h)
+
         # Wire logging to the log widget
         handler = _TUILogHandler(log_view)
         handler.setFormatter(logging.Formatter(
