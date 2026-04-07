@@ -575,7 +575,7 @@ def _add_video_layer(viewer, video_path: Path):
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         cap.release()
 
-        def _read_frame(block_info=None):
+        def _read_frame(block, block_info=None):
             if block_info is None:
                 return np.zeros((1, h, w, 3), dtype=np.uint8)
             idx = block_info[0]["chunk-location"][0]
