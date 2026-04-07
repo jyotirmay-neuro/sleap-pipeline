@@ -23,7 +23,7 @@ from sleap_pipeline.pipeline_state import (
 from sleap_pipeline.run_manager import RunManager
 from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES, format_duration
 from sleap_pipeline.tui.commands import (
-    Command, parse, open_config, format_runs_list, format_configs_list,
+    Command, parse, format_runs_list, format_configs_list,
 )
 from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
 
@@ -234,22 +234,7 @@ class PipelineApp(App):
 
         elif cmd.action == "config":
             if self.config_mgr:
-                msg = open_config(self.config_mgr)
-                log_view.write(msg)
-                # Snapshot if changed and reload
-                new_snap = self.config_mgr.snapshot_if_changed()
-                if new_snap:
-                    self.cfg = self.config_mgr.load_active()
-                    log_view.write(
-                        f"[green]Config saved as snapshot: "
-                        f"{new_snap}[/green]")
-                    # Update context if it exists
-                    if self._ctx:
-                        self._ctx.cfg = self.cfg
-                else:
-                    self.cfg = self.config_mgr.load_active()
-                    log_view.write("[dim]Config reloaded (no changes).[/dim]")
-                self.sub_title = self._build_subtitle()
+                self._open_config()
             else:
                 log_view.write("[red]Config manager not available.[/red]")
 
@@ -455,6 +440,56 @@ class PipelineApp(App):
             self.call_from_thread(log_view.write, f"[dim]{line}[/dim]")
 
     # ── Actions ────────────────────────────────────────────────────────
+
+    def _open_config(self) -> None:
+        """Open the config in an external editor using App.suspend().
+
+        suspend() saves and restores the terminal state so the
+        external process cannot corrupt Textual's raw/mouse-tracking
+        mode — which otherwise causes garbled "random characters".
+        """
+        import os
+        import platform
+        import subprocess
+
+        log_view = self.query_one("#log-view", RichLog)
+        cfg_path = self.config_mgr.base_config_path
+        self.config_mgr.ensure_base_config()
+
+        try:
+            with self.suspend():
+                if platform.system() == "Windows":
+                    os.startfile(str(cfg_path))
+                elif platform.system() == "Darwin":
+                    subprocess.Popen(["open", str(cfg_path)])
+                else:
+                    editor = os.environ.get("EDITOR", "nano")
+                    subprocess.Popen([editor, str(cfg_path)])
+                # Give the OS a moment to launch the editor
+                import time
+                time.sleep(0.5)
+        except Exception as exc:
+            log_view.write(
+                f"[red]Could not open editor: {exc}[/red]\n"
+                f"Config is at: {cfg_path}")
+            return
+
+        log_view.write(
+            f"Opened [bold]{cfg_path.name}[/bold] in editor.\n"
+            f"[dim]Path: {cfg_path}[/dim]")
+
+        # Snapshot if changed and reload
+        new_snap = self.config_mgr.snapshot_if_changed()
+        if new_snap:
+            self.cfg = self.config_mgr.load_active()
+            log_view.write(
+                f"[green]Config saved as snapshot: {new_snap}[/green]")
+            if self._ctx:
+                self._ctx.cfg = self.cfg
+        else:
+            self.cfg = self.config_mgr.load_active()
+            log_view.write("[dim]Config reloaded (no changes).[/dim]")
+        self.sub_title = self._build_subtitle()
 
     def _refresh_sidebar(self) -> None:
         sidebar = self.query_one("#status", StatusSidebar)
