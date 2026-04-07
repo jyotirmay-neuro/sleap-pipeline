@@ -145,6 +145,7 @@ class PipelineApp(App):
                 with VerticalScroll(id="sidebar-scroll"):
                     yield StatusSidebar(self.state, self.run_manager,
                                         id="status")
+                    yield ConfigEditorPanel(self.cfg, id="config-editor")
             with Vertical(id="main-area"):
                 yield RichLog(id="log-view", highlight=True, markup=True,
                               wrap=True, max_lines=2000)
@@ -477,12 +478,11 @@ class PipelineApp(App):
         self._config_changed_keys = set()
         self._config_pre_edit = copy.deepcopy(self.cfg)
 
-        # Swap sidebar: hide status, mount config panel
-        status = self.query_one("#status", StatusSidebar)
-        status.display = False
-        scroll = self.query_one("#sidebar-scroll", VerticalScroll)
-        panel = ConfigEditorPanel(self.cfg, id="config-editor")
-        scroll.mount(panel)
+        # Swap sidebar: hide status, show config panel
+        self.query_one("#status", StatusSidebar).display = False
+        panel = self.query_one("#config-editor", ConfigEditorPanel)
+        panel.refresh_display(self.cfg, self._config_changed_keys)
+        panel.display = True
 
         # Update input placeholder
         cmd_input = self.query_one("#command-input", Input)
@@ -606,12 +606,7 @@ class PipelineApp(App):
             log_view.write("[dim]No config changes made.[/dim]")
 
         # Restore sidebar
-        try:
-            editor = self.query_one("#config-editor", ConfigEditorPanel)
-            editor.remove()
-        except Exception:
-            pass
-
+        self.query_one("#config-editor", ConfigEditorPanel).display = False
         status = self.query_one("#status", StatusSidebar)
         status.display = True
         status.refresh_status()

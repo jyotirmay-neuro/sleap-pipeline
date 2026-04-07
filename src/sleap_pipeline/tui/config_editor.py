@@ -682,7 +682,8 @@ class ConfigEditorPanel(Static):
         self._render()
 
     def on_mount(self) -> None:
-        self._render()
+        # Start hidden — toggled visible when user enters config mode
+        self.display = False
 
     def _render(self) -> None:
         lines: List[str] = ["[bold cyan]CONFIG EDITOR[/bold cyan]", ""]
