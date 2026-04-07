@@ -10,8 +10,6 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
-from textual.widgets import Static
-
 from sleap_pipeline.config import DEFAULTS, _cfg_get
 from sleap_pipeline.config_validator import (
     STEP_CONFIG_SECTIONS,
@@ -664,82 +662,65 @@ def _fmt_value(val) -> str:
     return str(val)
 
 
-class ConfigEditorPanel(Static):
-    """Renders all config sections and key-value pairs as Rich markup."""
+def render_config_markup(
+    cfg: dict, changed_keys: Set[str] | None = None,
+) -> str:
+    """Return Rich markup string showing all config sections and values."""
+    changed_keys = changed_keys or set()
+    lines: List[str] = ["[bold cyan]CONFIG EDITOR[/bold cyan]", ""]
 
-    def __init__(
-        self, cfg: dict, changed_keys: Set[str] | None = None, **kwargs,
-    ) -> None:
-        super().__init__("", **kwargs)
-        self._cfg = cfg
-        self._changed_keys = changed_keys or set()
+    for section, sub_defaults in DEFAULTS.items():
+        if not isinstance(sub_defaults, dict):
+            continue
+        steps = _STEP_USAGE.get(section, [])
+        step_tag = (
+            f" [dim](step {','.join(str(s) for s in steps)})[/dim]"
+            if steps else ""
+        )
+        lines.append(f"[bold cyan][{section}][/bold cyan]{step_tag}")
 
-    def refresh_display(
-        self, cfg: dict, changed_keys: Set[str],
-    ) -> None:
-        self._cfg = cfg
-        self._changed_keys = changed_keys
-        self._render()
+        sub_cfg = cfg.get(section, {})
+        if not isinstance(sub_cfg, dict):
+            continue
 
-    def on_mount(self) -> None:
-        # Start hidden — toggled visible when user enters config mode
-        self.display = False
+        for key, default_val in sub_defaults.items():
+            dotkey = f"{section}.{key}"
+            val = sub_cfg.get(key, default_val)
+            val_str = _fmt_value(val)
 
-    def _render(self) -> None:
-        lines: List[str] = ["[bold cyan]CONFIG EDITOR[/bold cyan]", ""]
-
-        for section, sub_defaults in DEFAULTS.items():
-            if not isinstance(sub_defaults, dict):
-                continue
-            steps = _STEP_USAGE.get(section, [])
-            step_tag = (
-                f" [dim](step {','.join(str(s) for s in steps)})[/dim]"
-                if steps else ""
-            )
-            lines.append(f"[bold cyan][{section}][/bold cyan]{step_tag}")
-
-            sub_cfg = self._cfg.get(section, {})
-            if not isinstance(sub_cfg, dict):
-                continue
-
-            for key, default_val in sub_defaults.items():
-                dotkey = f"{section}.{key}"
-                val = sub_cfg.get(key, default_val)
-                val_str = _fmt_value(val)
-
-                # Determine markers
-                is_changed = dotkey in self._changed_keys
-                is_required_unset = (
-                    val is None
-                    and dotkey in (
-                        "sleap_inference.centroid_model",
-                        "sleap_inference.instance_model",
-                    )
+            # Determine markers
+            is_changed = dotkey in changed_keys
+            is_required_unset = (
+                val is None
+                and dotkey in (
+                    "sleap_inference.centroid_model",
+                    "sleap_inference.instance_model",
                 )
+            )
 
-                # Truncate key and value to fit
-                max_val = 20
-                if len(val_str) > max_val:
-                    val_str = val_str[:max_val - 1] + "\u2026"
-                key_display = key
-                if len(key_display) > 30:
-                    key_display = key_display[:29] + "\u2026"
+            # Truncate key and value to fit
+            max_val = 20
+            if len(val_str) > max_val:
+                val_str = val_str[:max_val - 1] + "\u2026"
+            key_display = key
+            if len(key_display) > 30:
+                key_display = key_display[:29] + "\u2026"
 
-                # Build the dots
-                dots_len = _WIDTH - len(key_display) - len(val_str) - 4
-                dots = "\u00b7" * max(dots_len, 1)
+            # Build the dots
+            dots_len = _WIDTH - len(key_display) - len(val_str) - 4
+            dots = "\u00b7" * max(dots_len, 1)
 
-                # Apply colour
-                if is_changed:
-                    val_markup = f"[yellow]{val_str}[/yellow]"
-                elif is_required_unset:
-                    val_markup = f"[red]{val_str} ![/red]"
-                else:
-                    val_markup = f"[dim]{val_str}[/dim]"
+            # Apply colour
+            if is_changed:
+                val_markup = f"[yellow]{val_str}[/yellow]"
+            elif is_required_unset:
+                val_markup = f"[red]{val_str} ![/red]"
+            else:
+                val_markup = f"[dim]{val_str}[/dim]"
 
-                lines.append(
-                    f"  {key_display} [dim]{dots}[/dim] {val_markup}")
+            lines.append(
+                f"  {key_display} [dim]{dots}[/dim] {val_markup}")
 
-            lines.append("")  # blank between sections
+        lines.append("")  # blank between sections
 
-        self.update("\n".join(lines))
+    return "\n".join(lines)

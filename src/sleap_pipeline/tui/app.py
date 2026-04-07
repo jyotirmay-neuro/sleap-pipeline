@@ -26,9 +26,9 @@ from sleap_pipeline.tui.commands import (
     Command, parse, format_runs_list, format_configs_list,
 )
 from sleap_pipeline.tui.config_editor import (
-    ConfigEditorPanel, parse_config_command, coerce_value,
+    parse_config_command, coerce_value,
     validate_value, format_help, format_section_help,
-    CONFIG_METADATA,
+    CONFIG_METADATA, render_config_markup,
 )
 from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
 
@@ -145,7 +145,6 @@ class PipelineApp(App):
                 with VerticalScroll(id="sidebar-scroll"):
                     yield StatusSidebar(self.state, self.run_manager,
                                         id="status")
-                    yield ConfigEditorPanel(self.cfg, id="config-editor")
             with Vertical(id="main-area"):
                 yield RichLog(id="log-view", highlight=True, markup=True,
                               wrap=True, max_lines=2000)
@@ -478,11 +477,9 @@ class PipelineApp(App):
         self._config_changed_keys = set()
         self._config_pre_edit = copy.deepcopy(self.cfg)
 
-        # Swap sidebar: hide status, show config panel
-        self.query_one("#status", StatusSidebar).display = False
-        panel = self.query_one("#config-editor", ConfigEditorPanel)
-        panel.refresh_display(self.cfg, self._config_changed_keys)
-        panel.display = True
+        # Swap sidebar content to config display
+        status = self.query_one("#status", StatusSidebar)
+        status.update(render_config_markup(self.cfg, self._config_changed_keys))
 
         # Update input placeholder
         cmd_input = self.query_one("#command-input", Input)
@@ -605,11 +602,8 @@ class PipelineApp(App):
         else:
             log_view.write("[dim]No config changes made.[/dim]")
 
-        # Restore sidebar
-        self.query_one("#config-editor", ConfigEditorPanel).display = False
-        status = self.query_one("#status", StatusSidebar)
-        status.display = True
-        status.refresh_status()
+        # Restore sidebar to step-status display
+        self.query_one("#status", StatusSidebar).refresh_status()
 
         cmd_input = self.query_one("#command-input", Input)
         cmd_input.placeholder = "Type a command (help for options)..."
@@ -621,8 +615,9 @@ class PipelineApp(App):
     def _refresh_config_panel(self) -> None:
         """Re-render the config editor sidebar after a value change."""
         try:
-            panel = self.query_one("#config-editor", ConfigEditorPanel)
-            panel.refresh_display(self.cfg, self._config_changed_keys)
+            status = self.query_one("#status", StatusSidebar)
+            status.update(
+                render_config_markup(self.cfg, self._config_changed_keys))
         except Exception:
             pass
 
