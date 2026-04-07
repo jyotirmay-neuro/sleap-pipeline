@@ -184,6 +184,20 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return result
 
 
+def _strip_defaults(cfg: dict, defaults: dict) -> dict:
+    """Return only the keys/values in *cfg* that differ from *defaults*."""
+    result: dict = {}
+    for k, v in cfg.items():
+        dv = defaults.get(k)
+        if isinstance(v, dict) and isinstance(dv, dict):
+            sub = _strip_defaults(v, dv)
+            if sub:
+                result[k] = sub
+        elif v != dv:
+            result[k] = v
+    return result
+
+
 def load_config(search_dir: Optional[Path] = None) -> dict:
     """Load pipeline config from YAML, deep-merged with built-in defaults.
 
@@ -450,6 +464,24 @@ class ConfigManager:
         if self._base_path.exists():
             return _file_sha256(self._base_path)
         return None
+
+    # ── Writing config back ─────────────────────────────────────────────
+
+    def write_base_config(self, cfg: dict) -> None:
+        """Write *cfg* to the base config YAML, replacing its contents.
+
+        Call ``snapshot_if_changed()`` afterwards to create an immutable
+        snapshot of the new state.
+        """
+        self._base_path.parent.mkdir(parents=True, exist_ok=True)
+        # Strip DEFAULTS layer so the YAML only stores user overrides
+        # that differ from built-in defaults.
+        user_layer = _strip_defaults(cfg, DEFAULTS)
+        with open(self._base_path, "w") as fh:
+            yaml.dump(user_layer, fh,
+                      default_flow_style=False, sort_keys=False)
+        self._cfg = None  # force reload on next access
+        logging.info(f"Base config written to {self._base_path}")
 
     # ── Internals ──────────────────────────────────────────────────────
 

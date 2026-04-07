@@ -9,7 +9,7 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.worker import WorkerState
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
 from sleap_pipeline import __version__
@@ -24,6 +24,11 @@ from sleap_pipeline.run_manager import RunManager
 from sleap_pipeline.terminal_ui import STEP_SHORT_NAMES, format_duration
 from sleap_pipeline.tui.commands import (
     Command, parse, format_runs_list, format_configs_list,
+)
+from sleap_pipeline.tui.config_editor import (
+    ConfigEditorPanel, parse_config_command, coerce_value,
+    validate_value, format_help, format_section_help,
+    CONFIG_METADATA,
 )
 from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
 
@@ -53,6 +58,10 @@ APP_CSS = """\
     dock: left;
     border-right: solid $primary-background;
     padding: 1;
+}
+
+#sidebar-scroll {
+    height: 1fr;
 }
 
 #main-area {
@@ -114,6 +123,10 @@ class PipelineApp(App):
         self.run_manager = RunManager(output_dir)
         self._cancel_requested = False
         self._current_step_name = None
+        # Config editor state
+        self._config_mode = False
+        self._config_changed_keys: set = set()
+        self._config_pre_edit: dict = {}
         # Pipeline context — created lazily
         self._ctx = None
 
@@ -129,7 +142,9 @@ class PipelineApp(App):
         yield Header()
         with Horizontal():
             with Vertical(id="sidebar"):
-                yield StatusSidebar(self.state, self.run_manager, id="status")
+                with VerticalScroll(id="sidebar-scroll"):
+                    yield StatusSidebar(self.state, self.run_manager,
+                                        id="status")
             with Vertical(id="main-area"):
                 yield RichLog(id="log-view", highlight=True, markup=True,
                               wrap=True, max_lines=2000)
@@ -209,6 +224,11 @@ class PipelineApp(App):
 
         log_view = self.query_one("#log-view", RichLog)
         log_view.write(f"[bold]> {text}[/bold]")
+
+        # Config-editing mode has its own command parser
+        if self._config_mode:
+            self._dispatch_config_cmd(text)
+            return
 
         cmd = parse(text)
         if cmd is None:
@@ -442,34 +462,174 @@ class PipelineApp(App):
     # ── Actions ────────────────────────────────────────────────────────
 
     def _open_config(self) -> None:
-        """Show the config path and reload after the user edits it.
+        """Enter inline config-editing mode."""
+        import copy
 
-        Does NOT launch an external process — on some terminal setups
-        (e.g. Git Bash / mintty on Windows) any subprocess or
-        os.startfile() call corrupts Textual's terminal mode.
-        """
         log_view = self.query_one("#log-view", RichLog)
-        cfg_path = self.config_mgr.base_config_path
-        self.config_mgr.ensure_base_config()
 
-        log_view.write(
-            f"[bold cyan]Config file:[/bold cyan]\n"
-            f"  {cfg_path}\n\n"
-            f"[dim]Open this file in your editor, save it, then type "
-            f"[bold]config[/bold] again to reload.[/dim]")
-
-        # Reload and snapshot if changed since last load
-        new_snap = self.config_mgr.snapshot_if_changed()
-        if new_snap:
-            self.cfg = self.config_mgr.load_active()
+        if self._pipeline_busy:
             log_view.write(
-                f"[green]Config changed — saved as snapshot: "
-                f"{new_snap}[/green]")
+                "[yellow]Cannot edit config while a step is running.[/yellow]")
+            return
+
+        self.config_mgr.ensure_base_config()
+        self._config_mode = True
+        self._config_changed_keys = set()
+        self._config_pre_edit = copy.deepcopy(self.cfg)
+
+        # Swap sidebar: hide status, mount config panel
+        status = self.query_one("#status", StatusSidebar)
+        status.display = False
+        scroll = self.query_one("#sidebar-scroll", VerticalScroll)
+        panel = ConfigEditorPanel(self.cfg, id="config-editor")
+        scroll.mount(panel)
+
+        # Update input placeholder
+        cmd_input = self.query_one("#command-input", Input)
+        cmd_input.placeholder = "section.key: value | section.key | done"
+
+        # Instructions
+        log_view.write(
+            "\n[bold cyan]Config Editor[/bold cyan]\n\n"
+            "[dim]The sidebar shows all config sections and values.\n\n"
+            "Commands:[/dim]\n"
+            "  [bold]section.key: value[/bold]   set a value\n"
+            "  [bold]section.key: default[/bold] reset to default\n"
+            "  [bold]section.key[/bold]           show help for key\n"
+            "  [bold]section[/bold]               list keys in section\n"
+            "  [bold]done[/bold]                  save and exit\n")
+
+    # ── Config-mode dispatch ──────────────────────────────────────────
+
+    def _dispatch_config_cmd(self, text: str) -> None:
+        """Handle input while in config-editing mode."""
+        from sleap_pipeline.config import DEFAULTS, _cfg_get
+
+        log_view = self.query_one("#log-view", RichLog)
+        cmd = parse_config_command(text)
+
+        if cmd is None:
+            log_view.write(
+                f"[red]Invalid: {text}[/red]\n"
+                "[dim]Use  section.key: value  |  section.key  |  done[/dim]")
+            return
+
+        if cmd.action == "exit":
+            self._exit_config_mode()
+            return
+
+        if cmd.action == "help_section":
+            log_view.write(format_section_help(cmd.key))
+            return
+
+        if cmd.action == "help":
+            log_view.write(format_help(cmd.key, self.cfg))
+            return
+
+        # Validate that key exists
+        if "." not in cmd.key:
+            log_view.write(f"[red]Invalid key: {cmd.key}[/red]")
+            return
+        section, subkey = cmd.key.split(".", 1)
+        if section not in self.cfg or not isinstance(
+            self.cfg.get(section), dict
+        ):
+            log_view.write(f"[red]Unknown section: {section}[/red]")
+            return
+        if subkey not in self.cfg[section]:
+            log_view.write(f"[red]Unknown key: {cmd.key}[/red]")
+            return
+
+        if cmd.action == "reset":
+            default_val = DEFAULTS.get(section, {}).get(subkey)
+            self.cfg[section][subkey] = default_val
+            self._config_changed_keys.add(cmd.key)
+            log_view.write(
+                f"[green]{cmd.key} reset to default: {default_val!r}[/green]")
+            self._refresh_config_panel()
+            return
+
+        if cmd.action == "set":
+            current = self.cfg[section][subkey]
+            meta = CONFIG_METADATA.get(cmd.key, {})
+            # Infer type from metadata or current value
+            type_hint = meta.get("type")
+            if not type_hint:
+                if isinstance(current, bool):
+                    type_hint = "bool"
+                elif isinstance(current, int):
+                    type_hint = "int"
+                elif isinstance(current, float):
+                    type_hint = "float"
+                elif isinstance(current, list):
+                    type_hint = "list"
+                else:
+                    type_hint = "str"
+
+            value, err = coerce_value(cmd.value, current, type_hint)
+            if err:
+                log_view.write(f"[red]{err}[/red]")
+                return
+
+            val_err = validate_value(cmd.key, value)
+            if val_err:
+                log_view.write(f"[yellow]{val_err}[/yellow]")
+
+            self.cfg[section][subkey] = value
+            self._config_changed_keys.add(cmd.key)
+            log_view.write(f"[green]{cmd.key} = {value!r}[/green]")
+            self._refresh_config_panel()
+
+    def _exit_config_mode(self) -> None:
+        """Leave config-editing mode, save changes, restore sidebar."""
+        from sleap_pipeline.config import _cfg_get
+
+        log_view = self.query_one("#log-view", RichLog)
+
+        if self._config_changed_keys:
+            self.config_mgr.write_base_config(self.cfg)
+            snap_id = self.config_mgr.snapshot_if_changed()
+
+            log_view.write("\n[bold cyan]Config changes saved:[/bold cyan]")
+            for key in sorted(self._config_changed_keys):
+                old = _cfg_get(self._config_pre_edit, key)
+                new = _cfg_get(self.cfg, key)
+                log_view.write(f"  {key}: {old!r} -> {new!r}")
+            if snap_id:
+                log_view.write(
+                    f"[green]Snapshot: {snap_id}[/green]")
+
             if self._ctx:
                 self._ctx.cfg = self.cfg
+            self.sub_title = self._build_subtitle()
         else:
-            self.cfg = self.config_mgr.load_active()
-        self.sub_title = self._build_subtitle()
+            log_view.write("[dim]No config changes made.[/dim]")
+
+        # Restore sidebar
+        try:
+            editor = self.query_one("#config-editor", ConfigEditorPanel)
+            editor.remove()
+        except Exception:
+            pass
+
+        status = self.query_one("#status", StatusSidebar)
+        status.display = True
+        status.refresh_status()
+
+        cmd_input = self.query_one("#command-input", Input)
+        cmd_input.placeholder = "Type a command (help for options)..."
+
+        self._config_mode = False
+        self._config_changed_keys = set()
+        self._config_pre_edit = {}
+
+    def _refresh_config_panel(self) -> None:
+        """Re-render the config editor sidebar after a value change."""
+        try:
+            panel = self.query_one("#config-editor", ConfigEditorPanel)
+            panel.refresh_display(self.cfg, self._config_changed_keys)
+        except Exception:
+            pass
 
     def _refresh_sidebar(self) -> None:
         sidebar = self.query_one("#status", StatusSidebar)

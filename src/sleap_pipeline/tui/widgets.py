@@ -114,7 +114,7 @@ class HelpPanel(Static):
 [bold]repeat <N>[/bold]           Rerun step N (archives previous output)
 [bold]remove <N>[/bold]           Archive and remove step N output
 [bold]status[/bold]               Refresh the status panel
-[bold]config[/bold]               Open pipeline config in editor
+[bold]config[/bold]               Open inline config editor
 [bold]configs[/bold]              List config snapshots
 [bold]use config:<id>[/bold]      Switch to a specific config snapshot
 [bold]runs <N>[/bold]             List all archived runs for step N
