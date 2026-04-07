@@ -670,7 +670,7 @@ class ConfigEditorPanel(Static):
     def __init__(
         self, cfg: dict, changed_keys: Set[str] | None = None, **kwargs,
     ) -> None:
-        super().__init__(**kwargs)
+        super().__init__("", **kwargs)
         self._cfg = cfg
         self._changed_keys = changed_keys or set()
 
