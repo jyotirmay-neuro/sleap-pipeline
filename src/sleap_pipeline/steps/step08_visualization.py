@@ -261,7 +261,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     from sleap_pipeline.steps.step08_changes import ChangeBuffer, Severity
     from sleap_pipeline.steps.step08_widgets import (
         TimelineWidget, BreakpointListWidget, InstancePanelWidget,
-        EditToolbar,
+        EditToolbar, HelpWidget,
     )
 
     vc = cfg.get("visualization", {})
@@ -272,8 +272,19 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
 
     n_frames, n_tracks, n_nodes, _ = tracks.shape
 
+    # Validate node_names match data
+    if len(node_names) != n_nodes:
+        logging.warning(
+            f"node_names length ({len(node_names)}) != n_nodes ({n_nodes}); "
+            f"generating labels from data")
+        node_names = [f"node_{i}" for i in range(n_nodes)]
+
     # Change buffer (non-destructive editing with undo)
     buffer = ChangeBuffer(tracks)
+
+    # Guard flag: prevents feedback loops when programmatically updating
+    # napari point layers (which triggers data-changed events).
+    _updating_layers = [False]
 
     # Build track analyzer for breakpoint navigation
     analyzer = TrackAnalyzer(
@@ -297,15 +308,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
 
     # Track trails (napari Tracks layer)
     tracks_data = _build_napari_tracks(buffer.working, n_tracks, analyzer.anchor_idx)
-    colours_rgb = [_hex_to_rgb(track_cols[t % len(track_cols)])
-                   if track_cols else [1.0, 1.0, 1.0]
-                   for t in range(n_tracks)]
     if tracks_data.shape[0] > 0:
-        # Build color_by_track for the tracks layer
-        track_ids_for_color = tracks_data[:, 1].astype(int) if tracks_data.shape[0] > 0 else np.array([])
-        color_cycle = [_hex_to_rgb(track_cols[t % len(track_cols)])
-                       if track_cols else [1.0, 1.0, 1.0]
-                       for t in range(n_tracks)]
         viewer.add_tracks(
             tracks_data,
             name="Trajectories",
@@ -315,14 +318,18 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
         )
 
     # Points layers (one per track, for skeleton node display)
+    # Each layer carries node_name labels via text properties
     point_layers = []
     for t in range(n_tracks):
-        pts, props = _track_to_points(buffer.working, t, n_nodes)
+        pts, props = _track_to_points(buffer.working, t, n_nodes, node_names)
         col = _hex_to_rgb(track_cols[t % len(track_cols)]) if track_cols else None
         layer = viewer.add_points(
             pts, name=f"Track {t}",
-            size=5, face_color=col or "white",
-            properties=props, visible=True)
+            size=6, face_color=col or "white",
+            properties=props, visible=True,
+            text={"string": "{node_name}", "size": 8, "color": "white",
+                  "anchor": "upper_left", "translation": [0, 5]},
+        )
         point_layers.append(layer)
 
     # ── Custom Qt widgets ────────────────────────────────────────────────
@@ -344,8 +351,9 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     viewer.window.add_dock_widget(bp_list, name="Breakpoints",
                                   area="left")
 
-    # Instance panel (right)
-    inst_panel = InstancePanelWidget(n_tracks, track_cols)
+    # Instance panel (right) — with node names for labelling
+    inst_panel = InstancePanelWidget(n_tracks, track_cols,
+                                     node_names=node_names)
     viewer.window.add_dock_widget(inst_panel, name="Instances",
                                   area="right")
 
@@ -354,16 +362,38 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     viewer.window.add_dock_widget(toolbar, name="Edit Tools",
                                   area="bottom")
 
+    # Help widget (right, hidden by default)
+    help_widget = HelpWidget()
+    help_dock = viewer.window.add_dock_widget(
+        help_widget, name="Help (H)", area="right")
+    help_dock.setVisible(False)
+
     # ── Wire up interactions ─────────────────────────────────────────────
 
     def _refresh_display():
         """Refresh all visual layers from the working buffer."""
-        timeline.set_occupancy(buffer.working)
-        for t in range(n_tracks):
-            pts, props = _track_to_points(buffer.working, t, n_nodes)
-            point_layers[t].data = pts
-            point_layers[t].properties = props
-        toolbar.update_state(buffer.n_changes, buffer.can_undo, buffer.can_redo)
+        _updating_layers[0] = True
+        try:
+            timeline.set_occupancy(buffer.working)
+            for t in range(n_tracks):
+                pts, props = _track_to_points(
+                    buffer.working, t, n_nodes, node_names)
+                point_layers[t].data = pts
+                point_layers[t].properties = props
+            # Update trajectory trails
+            td = _build_napari_tracks(
+                buffer.working, n_tracks, analyzer.anchor_idx)
+            for layer in viewer.layers:
+                if layer.name == "Trajectories":
+                    layer.data = td
+                    break
+            # Refresh instance panel for current frame
+            frame = int(viewer.dims.point[0])
+            inst_panel.update_frame(frame, n_frames, buffer.working)
+            toolbar.update_state(
+                buffer.n_changes, buffer.can_undo, buffer.can_redo)
+        finally:
+            _updating_layers[0] = False
 
     def _on_frame_change(event):
         frame = int(viewer.dims.point[0])
@@ -371,6 +401,51 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
         inst_panel.update_frame(frame, n_frames, buffer.working)
 
     viewer.dims.events.current_step.connect(_on_frame_change)
+
+    # ── Capture interactive point edits from napari ──────────────────────
+    # When the user drags a point in a Points layer, napari updates the
+    # layer's .data array directly.  We detect that change here and feed
+    # it into the ChangeBuffer so it is properly recorded (undo-able,
+    # save-able, and reflected in the "Changes" counter).
+
+    def _make_point_edit_handler(track_id):
+        """Return a callback for one Points layer's data-change event."""
+        def _on_data_change(event=None):
+            if _updating_layers[0]:
+                return
+            layer = point_layers[track_id]
+            new_pts = layer.data          # (N, 3): [frame, y, x]
+            props = layer.properties
+            if "frame" not in props or "node" not in props:
+                return
+            frame_ids = props["frame"]
+            node_ids = props["node"]
+            if len(new_pts) != len(frame_ids):
+                return  # shape mismatch — layer was rebuilt
+            # Compare each point against the ChangeBuffer's working array
+            changed_any = False
+            for i, (pt, f, n) in enumerate(
+                    zip(new_pts, frame_ids, node_ids)):
+                new_y, new_x = pt[1], pt[2]
+                cur_x = buffer.working[f, track_id, n, 0]
+                cur_y = buffer.working[f, track_id, n, 1]
+                if (np.isfinite(new_x) and np.isfinite(new_y)
+                        and (abs(new_x - cur_x) > 0.01
+                             or abs(new_y - cur_y) > 0.01)):
+                    buffer.move_node(f, track_id, n, float(new_x), float(new_y))
+                    changed_any = True
+            if changed_any:
+                # Refresh toolbar counter (but don't re-push layer data;
+                # napari already has the correct positions)
+                toolbar.update_state(
+                    buffer.n_changes, buffer.can_undo, buffer.can_redo)
+                viewer.status = (
+                    f"Moved point(s) on Track {track_id} "
+                    f"({buffer.n_changes} total changes)")
+        return _on_data_change
+
+    for t in range(n_tracks):
+        point_layers[t].events.data.connect(_make_point_edit_handler(t))
 
     # Edit actions
     def _get_frame_range(frame):
@@ -380,56 +455,75 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
         elif scope == "future":
             return frame, n_frames - 1
         else:
-            return frame, n_frames - 1  # TODO: range picker dialog
+            return frame, n_frames - 1
 
     def _on_swap(track_a, track_b):
         frame = int(viewer.dims.point[0])
         f_start, f_end = _get_frame_range(frame)
         buffer.swap_tracks(track_a, track_b, f_start, f_end)
         _refresh_display()
+        viewer.status = (
+            f"Swapped Track {track_a} <-> {track_b} "
+            f"(frames {f_start}-{f_end})")
 
     def _on_delete(track_id):
         frame = int(viewer.dims.point[0])
         f_start, f_end = _get_frame_range(frame)
         buffer.delete_range(track_id, f_start, f_end)
         _refresh_display()
+        viewer.status = (
+            f"Deleted Track {track_id} (frames {f_start}-{f_end})")
 
     def _on_confirm(track_id):
-        # Mark as reviewed (tracked in corrected_frames set)
         frame = int(viewer.dims.point[0])
         viewer.status = f"Track {track_id} confirmed at frame {frame}"
 
     def _on_interpolate(track_id):
         frame = int(viewer.dims.point[0])
-        # Find gap boundaries around current frame
         result = _find_gap_around(buffer.working, track_id, frame)
         if result:
             gap_start, gap_end = result
             buffer.interpolate_gap(track_id, gap_start, gap_end)
             _refresh_display()
-            viewer.status = f"Interpolated Track {track_id} frames {gap_start}-{gap_end}"
+            viewer.status = (
+                f"Interpolated Track {track_id} "
+                f"frames {gap_start}-{gap_end}")
         else:
-            viewer.status = f"No gap found for Track {track_id} near frame {frame}"
+            viewer.status = (
+                f"No gap found for Track {track_id} near frame {frame}")
 
     def _on_assign(from_track, to_track):
         frame = int(viewer.dims.point[0])
         propagate = inst_panel.scope == "future"
-        buffer.assign_track(frame, from_track, to_track, propagate=propagate)
+        buffer.assign_track(frame, from_track, to_track,
+                            propagate=propagate)
         _refresh_display()
+        scope = "future frames" if propagate else "current frame"
+        viewer.status = (
+            f"Assigned Track {from_track} -> {to_track} ({scope})")
 
     def _on_undo():
-        buffer.undo()
-        _refresh_display()
+        change = buffer.undo()
+        if change:
+            _refresh_display()
+            viewer.status = f"Undo: {change.description}"
+        else:
+            viewer.status = "Nothing to undo"
 
     def _on_redo():
-        buffer.redo()
-        _refresh_display()
+        change = buffer.redo()
+        if change:
+            _refresh_display()
+            viewer.status = f"Redo: {change.description}"
+        else:
+            viewer.status = "Nothing to redo"
 
     def _on_save():
         from sleap_pipeline.steps.step08_slp_bridge import (
             save_corrected, get_corrected_frame_set,
         )
-        corrected_frames = get_corrected_frame_set(buffer.original, buffer.working)
+        corrected_frames = get_corrected_frame_set(
+            buffer.original, buffer.working)
         slp_out = output_dir / "data" / "stitched_shortened_tracks.slp"
         # Back up original
         backup = output_dir / "data" / "stitched_shortened_tracks_backup.slp"
@@ -440,7 +534,8 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
 
         from sleap_pipeline.steps.step08_slp_bridge import load_for_review
         try:
-            _, _, orig_labels = load_for_review(backup if backup.exists() else slp_out)
+            _, _, orig_labels = load_for_review(
+                backup if backup.exists() else slp_out)
         except Exception:
             orig_labels = None
 
@@ -453,7 +548,12 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
             labels = numpy_to_labels(buffer.working, node_names)
             save_slp(labels, slp_out)
 
-        viewer.status = f"Saved {len(corrected_frames)} corrected frames"
+        n_corr = len(corrected_frames)
+        viewer.status = (
+            f"Saved: {n_corr} corrected frame(s), "
+            f"{buffer.n_changes} edit(s)")
+        logging.info(
+            f"Step 8 saved: {n_corr} corrected frames to {slp_out.name}")
 
     inst_panel.action_swap.connect(_on_swap)
     inst_panel.action_delete.connect(_on_delete)
@@ -530,18 +630,24 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     def _save_key(viewer):
         _on_save()
 
+    @viewer.bind_key("h")
+    def _toggle_help(viewer):
+        """Toggle the help panel."""
+        help_dock.setVisible(not help_dock.isVisible())
+
     # Initial state
     inst_panel.update_frame(0, n_frames, buffer.working)
     toolbar.update_state(0, False, False)
 
     print("\n>>> TRACK REVIEW & CORRECTION <<<")
+    print(f"  Tracks: {n_tracks} | Nodes: {', '.join(node_names)} "
+          f"| Frames: {n_frames}")
     print(f"  {len(breakpoints)} breakpoints detected "
           f"({analyzer.n_swaps} swaps, {analyzer.n_jumps} jumps, "
           f"{analyzer.n_gaps} gaps)")
-    print("  Keyboard: N/P = next/prev breakpoint, "
-          "Ctrl+N/P = next/prev jump")
-    print("  Ctrl+T = quick swap, Ctrl+Z = undo, Ctrl+S = save")
-    print("  Close napari when done.\n")
+    print("  Press H for help  |  Ctrl+S to save  |  "
+          "Close napari when done.")
+    print()
 
     napari.run()
 
@@ -551,10 +657,10 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     changes_made = buffer.has_changes
 
     if changes_made:
-        logging.info(f"Step 9: {buffer.n_changes} edits, "
+        logging.info(f"Step 8: {buffer.n_changes} edits, "
                      f"{len(corrected_frames)} frames modified")
     else:
-        logging.info("Step 9: no corrections made")
+        logging.info("Step 8: no corrections made")
 
     return buffer.working, changes_made, corrected_frames
 
@@ -626,12 +732,20 @@ def _build_napari_tracks(tracks: np.ndarray, n_tracks: int,
     return np.array(rows) if rows else np.zeros((0, 4))
 
 
-def _track_to_points(tracks, track_id, n_nodes):
-    """Convert a single track to napari points format."""
+def _track_to_points(tracks, track_id, n_nodes,
+                     node_names: Optional[List[str]] = None):
+    """Convert a single track to napari points format.
+
+    Returns points as (N, 3) array [frame, y, x] and properties dict
+    with 'frame', 'node' (int), and 'node_name' (str) columns.
+    """
+    if node_names is None:
+        node_names = [f"node_{i}" for i in range(n_nodes)]
     n_frames = tracks.shape[0]
     pts = []
     frame_ids = []
     node_ids = []
+    name_ids = []
     for f in range(n_frames):
         for n in range(n_nodes):
             x, y = tracks[f, track_id, n]
@@ -639,8 +753,9 @@ def _track_to_points(tracks, track_id, n_nodes):
                 pts.append([f, y, x])
                 frame_ids.append(f)
                 node_ids.append(n)
+                name_ids.append(node_names[n])
     pts = np.array(pts) if pts else np.zeros((0, 3))
-    props = {"frame": frame_ids, "node": node_ids}
+    props = {"frame": frame_ids, "node": node_ids, "node_name": name_ids}
     return pts, props
 
 

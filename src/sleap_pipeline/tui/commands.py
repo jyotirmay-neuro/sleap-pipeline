@@ -88,6 +88,12 @@ def parse(text: str) -> Optional[Command]:
         except ValueError:
             pass
 
+    # done <N>  — manually mark a multi-session step as complete
+    if action == "done" and len(parts) >= 2:
+        steps = _parse_step_range(parts[1])
+        if steps:
+            return Command(action="done", steps=steps, raw=text)
+
     # use config:<snapshot_id>  — switch to a specific config snapshot
     if action == "use" and len(parts) >= 2:
         cfg_match = re.match(r"config:(.+)", parts[1])

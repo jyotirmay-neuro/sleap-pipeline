@@ -112,6 +112,7 @@ class HelpPanel(Static):
 [bold]run <N>[/bold]              Run step N
 [bold]run <N>-<M>[/bold]          Run steps N through M
 [bold]repeat <N>[/bold]           Rerun step N (archives previous output)
+[bold]done <N>[/bold]             Mark step N complete (for review steps)
 [bold]remove <N>[/bold]           Archive and remove step N output
 [bold]status[/bold]               Refresh the status panel
 [bold]config[/bold]               Open inline config editor
@@ -122,6 +123,8 @@ class HelpPanel(Static):
 [bold]help[/bold]                 Show this help
 [bold]quit[/bold]                 Exit the TUI
 
+[dim]Step 8 (Track Review) stays pending across sessions.[/dim]
+[dim]Run it as many times as needed; type 'done 8' when satisfied.[/dim]
 [dim]Config is auto-snapshotted on edit. Snapshots are immutable.[/dim]
 [dim]Keyboard: F1=Help  F5=Refresh  Ctrl+C=Stop  Ctrl+Q=Quit[/dim]"""
 

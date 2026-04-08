@@ -208,11 +208,16 @@ def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
     valid_steps = [s for s in VALID_STEP_NUMS
                    if from_step <= s <= to_step]
 
+    # Steps that are never auto-marked complete (multi-session review)
+    _never_auto_complete = {8}
+
     for step_num in valid_steps:
         step_name = STEP_NUM_TO_NAME[step_num]
         status = state.get_status(step_name)
 
-        if status == "complete" and not force:
+        # Multi-session steps always run without --force
+        if (status == "complete" and not force
+                and step_num not in _never_auto_complete):
             step_skip_panel(step_num)
             logging.info(f"Step {step_num}: {step_name} — already complete, skipping")
             continue
@@ -245,13 +250,21 @@ def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
         try:
             outputs = run_step(ctx, state, step_num)
             elapsed = time.time() - t0
-            state.mark_complete(
-                step_name,
-                outputs=outputs,
-                config_snapshot=config_mgr.active_snapshot_id,
-                config_hash=config_mgr.active_config_hash,
-                config_values=get_step_config_values(step_num, cfg),
-            )
+            if step_num in _never_auto_complete:
+                # Keep step pending so it can be re-opened without --force
+                state.reset_step(step_name)
+                logging.info(
+                    f"Step {step_num}: review session ended "
+                    f"({elapsed:.1f}s). Step remains pending for "
+                    f"future sessions.")
+            else:
+                state.mark_complete(
+                    step_name,
+                    outputs=outputs,
+                    config_snapshot=config_mgr.active_snapshot_id,
+                    config_hash=config_mgr.active_config_hash,
+                    config_values=get_step_config_values(step_num, cfg),
+                )
             step_complete_panel(step_num, elapsed)
         except Exception as exc:
             elapsed = time.time() - t0

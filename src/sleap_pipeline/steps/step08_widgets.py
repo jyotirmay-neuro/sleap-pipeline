@@ -88,10 +88,15 @@ class TimelineWidget(QWidget):
     def set_occupancy(self, tracks: np.ndarray) -> None:
         """Update occupancy from tracks array (n_frames, n_tracks, n_nodes, 2)."""
         n_frames, n_tracks = tracks.shape[:2]
+        # Keep scaling factors in sync with the data
+        self.n_frames = max(n_frames, 1)
+        self.n_tracks = n_tracks
         self._occupancy = np.zeros((n_tracks, n_frames), dtype=bool)
         for t in range(n_tracks):
-            # Track is present if any node is non-NaN
-            self._occupancy[t] = np.any(~np.isnan(tracks[:, t, :, 0]), axis=1)
+            # Track is present if any node has finite x AND y
+            has_x = ~np.isnan(tracks[:, t, :, 0])
+            has_y = ~np.isnan(tracks[:, t, :, 1])
+            self._occupancy[t] = np.any(has_x & has_y, axis=1)
         self.update()
 
     def set_breakpoints(self, breakpoints: List[Tuple[int, int, str]]) -> None:
@@ -150,12 +155,15 @@ class TimelineWidget(QWidget):
                 elif not occ[f] and in_range:
                     x0 = self._left_margin + start_f / self.n_frames * timeline_w
                     x1 = self._left_margin + f / self.n_frames * timeline_w
-                    p.drawRect(QRectF(x0, y + 1, x1 - x0, row_h - 2))
+                    # Ensure minimum 1px width so short ranges stay visible
+                    bar_w = max(x1 - x0, 1.0)
+                    p.drawRect(QRectF(x0, y + 1, bar_w, row_h - 2))
                     in_range = False
             if in_range:
                 x0 = self._left_margin + start_f / self.n_frames * timeline_w
                 x1 = self._left_margin + timeline_w
-                p.drawRect(QRectF(x0, y + 1, x1 - x0, row_h - 2))
+                bar_w = max(x1 - x0, 1.0)
+                p.drawRect(QRectF(x0, y + 1, bar_w, row_h - 2))
 
         # Draw breakpoint markers at bottom
         marker_y = h - self._bottom_margin + 2
@@ -324,10 +332,12 @@ class InstancePanelWidget(QWidget):
     action_assign = pyqtSignal(int, int)
 
     def __init__(self, n_tracks: int, track_colours: List[str],
+                 node_names: Optional[List[str]] = None,
                  parent: QWidget = None) -> None:
         super().__init__(parent)
         self.n_tracks = n_tracks
         self.track_colours = track_colours
+        self.node_names = node_names or []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -336,6 +346,15 @@ class InstancePanelWidget(QWidget):
         self._frame_label = QLabel("Frame: 0 / 0")
         self._frame_label.setStyleSheet("font-weight: bold; font-size: 12px;")
         layout.addWidget(self._frame_label)
+
+        # Node names header (auto-detected from data)
+        if self.node_names:
+            nodes_str = ", ".join(self.node_names)
+            nodes_label = QLabel(f"Nodes: {nodes_str}")
+            nodes_label.setWordWrap(True)
+            nodes_label.setStyleSheet(
+                "color: #999; font-size: 10px; margin-bottom: 4px;")
+            layout.addWidget(nodes_label)
 
         # Instance rows (one per track)
         self._scroll = QScrollArea()
@@ -417,7 +436,26 @@ class InstancePanelWidget(QWidget):
                 present = np.any(~np.isnan(data[:, 0]))
                 n_visible = int(np.sum(~np.isnan(data[:, 0])))
                 n_nodes = data.shape[0]
-                row.update_status(present, n_visible, n_nodes)
+                # Build tooltip showing which nodes are visible
+                visible_names = []
+                missing_names = []
+                for ni in range(n_nodes):
+                    name = (self.node_names[ni]
+                            if ni < len(self.node_names)
+                            else f"node_{ni}")
+                    if np.isfinite(data[ni, 0]):
+                        visible_names.append(name)
+                    else:
+                        missing_names.append(name)
+                tooltip = ""
+                if visible_names:
+                    tooltip += "Visible: " + ", ".join(visible_names)
+                if missing_names:
+                    if tooltip:
+                        tooltip += "\n"
+                    tooltip += "Missing: " + ", ".join(missing_names)
+                row.update_status(present, n_visible, n_nodes,
+                                  tooltip=tooltip)
             else:
                 row.update_status(False, 0, 0)
 
@@ -441,6 +479,11 @@ class InstancePanelWidget(QWidget):
                 to_track += 1  # skip self in the combo list
             if to_track != from_track:
                 self.action_assign.emit(from_track, to_track)
+            # Reset combo so it can be reused without stale selection
+            row = self._track_rows[from_track]
+            row.assign_combo.blockSignals(True)
+            row.assign_combo.setCurrentIndex(0)
+            row.assign_combo.blockSignals(False)
 
 
 class _TrackRow(QFrame):
@@ -492,15 +535,17 @@ class _TrackRow(QFrame):
         layout.addWidget(self.assign_combo)
 
     def update_status(self, present: bool, n_visible: int,
-                      n_nodes: int) -> None:
+                      n_nodes: int, tooltip: str = "") -> None:
         if present:
             self._status.setText(f"{n_visible}/{n_nodes} nodes")
             self._status.setStyleSheet("color: #c0c0c0;")
+            self._status.setToolTip(tooltip)
             self.btn_delete.setEnabled(True)
             self.btn_confirm.setEnabled(True)
         else:
             self._status.setText("absent")
             self._status.setStyleSheet("color: #606060;")
+            self._status.setToolTip("Track not present at this frame")
             self.btn_delete.setEnabled(False)
             self.btn_confirm.setEnabled(False)
 
@@ -554,3 +599,105 @@ class EditToolbar(QWidget):
         self._undo_btn.setEnabled(can_undo)
         self._redo_btn.setEnabled(can_redo)
         self._save_btn.setEnabled(n_changes > 0)
+
+
+# ── HelpWidget ─────────────────────────────────────────────────────────────
+
+
+class HelpWidget(QWidget):
+    """Scrollable help panel describing all features and shortcuts.
+
+    Toggle visibility with the H key in the napari viewer.
+    """
+
+    def __init__(self, parent: QWidget = None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QLabel(_HELP_HTML)
+        content.setWordWrap(True)
+        content.setTextFormat(Qt.RichText)
+        content.setStyleSheet("padding: 6px; font-size: 11px;")
+        scroll.setWidget(content)
+        layout.addWidget(scroll)
+        self.setMinimumWidth(320)
+
+
+_HELP_HTML = """\
+<h2 style="color:#58a6ff">Track Review &amp; Correction — Help</h2>
+
+<h3 style="color:#79c0ff">Workflow</h3>
+<ol>
+<li>Browse frames using the napari slider or timeline clicks.</li>
+<li>Use breakpoint navigation (<b>N</b>/<b>P</b>) to jump to detected issues.</li>
+<li>Fix issues using the panel buttons or by dragging points directly.</li>
+<li>Save with <b>Ctrl+S</b> when satisfied. Close napari to finish.</li>
+<li>This step can be re-opened multiple times. In the TUI, type
+    <b>done 8</b> when you are fully satisfied with the tracks.</li>
+</ol>
+
+<h3 style="color:#79c0ff">Keyboard Shortcuts</h3>
+<table cellpadding="3">
+<tr><td><b>N</b></td><td>Next breakpoint (severity-sorted)</td></tr>
+<tr><td><b>P</b></td><td>Previous breakpoint</td></tr>
+<tr><td><b>Ctrl+N</b></td><td>Next spatial jump</td></tr>
+<tr><td><b>Ctrl+P</b></td><td>Previous spatial jump</td></tr>
+<tr><td><b>Ctrl+T</b></td><td>Quick swap tracks 0 &lt;-&gt; 1 (forward)</td></tr>
+<tr><td><b>Ctrl+Z</b></td><td>Undo last edit</td></tr>
+<tr><td><b>Ctrl+Y</b></td><td>Redo</td></tr>
+<tr><td><b>Ctrl+S</b></td><td>Save corrections to .slp file</td></tr>
+<tr><td><b>H</b></td><td>Toggle this help panel</td></tr>
+</table>
+
+<h3 style="color:#79c0ff">Editing Points</h3>
+<p>Select a <b>Track N</b> layer in the napari layer list, then switch
+to <em>Select</em> mode (arrow icon in the napari toolbar, or press
+<b>3</b>). Click and drag points to reposition them. Changes are
+automatically recorded and can be undone.</p>
+
+<h3 style="color:#79c0ff">Instance Panel (right)</h3>
+<p>Shows all tracks at the current frame with their node visibility.</p>
+<ul>
+<li><b>&#10003;</b> — mark track as reviewed (visual confirmation)</li>
+<li><b>&#10005;</b> — delete track data over the selected scope</li>
+<li><b>&#10230;</b> — interpolate the nearest gap for this track</li>
+<li><b>&rarr; Track N</b> dropdown — reassign this instance to another
+    track identity</li>
+</ul>
+
+<h3 style="color:#79c0ff">Edit Scope</h3>
+<p>Controls which frames are affected by delete / swap / assign:</p>
+<ul>
+<li><b>Current Frame</b> — only the displayed frame</li>
+<li><b>Future Frames</b> — from current frame to end of video</li>
+</ul>
+
+<h3 style="color:#79c0ff">Swap Tracks</h3>
+<p>Use the A / B spinboxes at the bottom of the Instance panel to
+select two track IDs, then press <b>Swap A &lt;-&gt; B</b>. This
+exchanges the identity labels over the selected scope.</p>
+
+<h3 style="color:#79c0ff">Timeline (bottom)</h3>
+<p>Horizontal bars show where each track has data (coloured) vs gaps
+(empty). Coloured triangles mark breakpoints by severity:</p>
+<ul>
+<li style="color:#dc2828"><b>Red</b> — CRITICAL: probable ID swap</li>
+<li style="color:#e6a01e"><b>Orange</b> — HIGH: spatial jump</li>
+<li style="color:#c8c832"><b>Yellow</b> — MEDIUM: tracking gap</li>
+<li style="color:#64b464"><b>Green</b> — LOW: track entry/exit</li>
+</ul>
+<p>Click anywhere on the timeline to jump to that frame.</p>
+
+<h3 style="color:#79c0ff">Breakpoint List (left)</h3>
+<p>All detected issues sorted by severity. Click a row to jump to
+that frame. Use the dropdown to filter by severity level.</p>
+
+<h3 style="color:#79c0ff">Saving</h3>
+<p>Press <b>Ctrl+S</b> or click <em>Save Corrections</em>. The
+original .slp is backed up automatically. Corrected frames get
+user-Instance objects with from_predicted links for SLEAP
+compatibility.</p>
+"""

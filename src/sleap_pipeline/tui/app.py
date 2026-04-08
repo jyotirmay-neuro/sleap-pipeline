@@ -35,6 +35,12 @@ from sleap_pipeline.tui.widgets import HelpPanel, ProgressDisplay, StatusSidebar
 # Steps that launch napari and must run on the main thread (not a worker).
 _GUI_STEPS = {1, 8}
 
+# Steps that are never auto-marked "complete" — always available for re-runs.
+# Step 8 (visualization/review) is a multi-session activity: the user may
+# close napari and return later.  It stays "pending" until the user
+# explicitly marks it done via "done 8".
+_NEVER_AUTO_COMPLETE = {8}
+
 
 # ── Logging handler that writes to the RichLog widget ──────────────────────
 
@@ -316,6 +322,25 @@ class PipelineApp(App):
                         f"[dim]Step {step_num}: no output to remove.[/dim]")
             self._refresh_sidebar()
 
+        elif cmd.action == "done":
+            # Manually mark a multi-session step as complete
+            for step_num in cmd.steps:
+                step_name = STEP_NUM_TO_NAME[step_num]
+                complete_kwargs = dict(outputs=["user marked done"])
+                if self.config_mgr:
+                    complete_kwargs.update(
+                        config_snapshot=(
+                            self.config_mgr.active_snapshot_id),
+                        config_hash=(
+                            self.config_mgr.active_config_hash),
+                        config_values=get_step_config_values(
+                            step_num, self.cfg),
+                    )
+                self.state.mark_complete(step_name, **complete_kwargs)
+                log_view.write(
+                    f"[green]Step {step_num} marked complete.[/green]")
+            self._refresh_sidebar()
+
         elif cmd.action in ("run", "repeat"):
             if self._pipeline_busy:
                 log_view.write(
@@ -498,17 +523,32 @@ class PipelineApp(App):
                 try:
                     outputs = run_step(ctx, self.state, step_num)
                     elapsed = time.time() - t0
-                    complete_kwargs = dict(outputs=outputs)
-                    if self.config_mgr:
-                        complete_kwargs.update(
-                            config_snapshot=self.config_mgr.active_snapshot_id,
-                            config_hash=self.config_mgr.active_config_hash,
-                            config_values=get_step_config_values(
-                                step_num, self.cfg),
-                        )
-                    self.state.mark_complete(step_name, **complete_kwargs)
-                    print(f"  \u2713 Step {step_num} ({short}) completed in "
-                          f"{format_duration(elapsed)}")
+                    if step_num in _NEVER_AUTO_COMPLETE:
+                        # Multi-session steps stay pending so they can
+                        # be re-opened without --force.  Reset to
+                        # pending instead of marking complete.
+                        self.state.reset_step(step_name)
+                        print(
+                            f"  \u2713 Step {step_num} ({short}) session "
+                            f"ended ({format_duration(elapsed)}).  "
+                            f"Run again any time; type 'done {step_num}'"
+                            f" when satisfied.")
+                    else:
+                        complete_kwargs = dict(outputs=outputs)
+                        if self.config_mgr:
+                            complete_kwargs.update(
+                                config_snapshot=(
+                                    self.config_mgr.active_snapshot_id),
+                                config_hash=(
+                                    self.config_mgr.active_config_hash),
+                                config_values=get_step_config_values(
+                                    step_num, self.cfg),
+                            )
+                        self.state.mark_complete(
+                            step_name, **complete_kwargs)
+                        print(
+                            f"  \u2713 Step {step_num} ({short}) completed"
+                            f" in {format_duration(elapsed)}")
                 except Exception as exc:
                     elapsed = time.time() - t0
                     self.state.mark_failed(step_name, str(exc))
