@@ -46,6 +46,7 @@ from sleap_pipeline.config_validator import (
 from sleap_pipeline.pipeline_state import (
     STEP_NAMES, STEP_NUM_TO_NAME, VALID_STEP_NUMS, PipelineState,
 )
+from sleap_pipeline.run_manager import RunManager
 from sleap_pipeline.utils import get_logger, make_output_dirs
 
 
@@ -205,6 +206,8 @@ def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
         cfg=cfg, main_dir=main_dir, video_folder=video_folder,
         output_dir=output_dir, dirs=dirs)
 
+    run_mgr = RunManager(output_dir)
+
     valid_steps = [s for s in VALID_STEP_NUMS
                    if from_step <= s <= to_step]
 
@@ -221,6 +224,21 @@ def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
             step_skip_panel(step_num)
             logging.info(f"Step {step_num}: {step_name} — already complete, skipping")
             continue
+
+        # ── Pre-execution cleanup ──────────────────────────────────
+        # Force rerun: archive + clear output so internal checks see no files
+        if force and status == "complete":
+            archived = run_mgr.prepare_for_rerun(step_num)
+            if archived:
+                logging.info(f"Step {step_num}: previous output archived ({archived})")
+            state.invalidate_downstream(step_num)
+
+        # Crash recovery: clear partial/corrupted output
+        if state.needs_cleanup(step_name):
+            crashed_id = run_mgr.clean_crashed_output(step_num)
+            if crashed_id:
+                logging.info(f"Step {step_num}: crashed output archived ({crashed_id})")
+            state.clear_cleanup_flag(step_name)
 
         # Check prerequisites
         missing = state.validate_prerequisites(step_name)

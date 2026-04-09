@@ -46,3 +46,6 @@ bun.lock
 index.ts
 package.json
 tsconfig.json
+
+skills-lock.json
+.agents/

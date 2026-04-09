@@ -1,10 +1,11 @@
 """Custom Textual widgets for the pipeline TUI."""
 
 from textual.app import ComposeResult
-from textual.containers import VerticalScroll
+from textual.containers import VerticalScroll, Vertical
+from textual.events import Key
 from textual.reactive import reactive
 from textual.widget import Widget
-from textual.widgets import Static, ProgressBar
+from textual.widgets import Static, ProgressBar, Input, RichLog
 
 from rich.table import Table
 from rich.text import Text
@@ -130,3 +131,69 @@ class HelpPanel(Static):
 
     def on_mount(self) -> None:
         self.update(self.HELP_TEXT)
+
+
+# ── History-aware command input ────────────────────────────────────────────
+
+class HistoryInput(Input):
+    """Command input with ↑/↓ history navigation.
+
+    Delegates history storage to a :class:`CommandHistory` instance
+    injected at construction.  Arrow keys navigate history; all other
+    keys behave identically to the stock Textual ``Input``.
+    """
+
+    def __init__(self, history, **kwargs):
+        super().__init__(**kwargs)
+        self._history = history
+
+    def on_key(self, event: Key) -> None:
+        if event.key == "up":
+            event.prevent_default()
+            event.stop()
+            new_text = self._history.navigate_up(self.value)
+            self.value = new_text
+            self.cursor_position = len(new_text)
+        elif event.key == "down":
+            event.prevent_default()
+            event.stop()
+            new_text = self._history.navigate_down()
+            self.value = new_text
+            self.cursor_position = len(new_text)
+
+
+# ── Monitor panel (raw output + system stats) ──────────────────────────────
+
+class MonitorPanel(Widget):
+    """Middle dock showing live system resource usage and raw step output.
+
+    Layout::
+
+        ┌─────────────────────────────────┐
+        │  sys-stats  (2-4 lines)         │
+        ├─────────────────────────────────┤
+        │  raw-log  (verbose, scrollable) │
+        └─────────────────────────────────┘
+
+    ``sys-stats`` is refreshed every 2 s by the app's stats timer.
+    ``raw-log`` receives all Python logging at DEBUG level plus any
+    subprocess output routed by the step runner.
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="sys-stats")
+        yield RichLog(
+            id="raw-log",
+            highlight=False,
+            markup=True,
+            wrap=True,
+            max_lines=5000,
+        )
+
+    def write_raw(self, text: str) -> None:
+        """Append a line to the raw output log (call from main thread)."""
+        self.query_one("#raw-log", RichLog).write(text)
+
+    def update_stats(self, markup: str) -> None:
+        """Refresh the system-stats header (call from main thread)."""
+        self.query_one("#sys-stats", Static).update(markup)

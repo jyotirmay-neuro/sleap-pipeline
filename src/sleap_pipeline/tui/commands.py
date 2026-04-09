@@ -184,7 +184,8 @@ def format_runs_list(run_manager: RunManager, step_num: int) -> str:
         ts = r.get("timestamp", "?")[:19]
         run_id = r.get("run_id", "?")
         n_files = len(r.get("files", []))
-        lines.append(f"  {i}. {run_id}  ({ts})  [{n_files} file(s)]")
+        tag = " [crashed]" if r.get("crashed") else ""
+        lines.append(f"  {i}. {run_id}  ({ts})  [{n_files} file(s)]{tag}")
     lines.append(f"\nRestore with: use {step_num}:<run_id>")
     return "\n".join(lines)
 

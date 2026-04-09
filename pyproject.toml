@@ -52,6 +52,9 @@ dependencies = [
 
     # Lazy video loading for napari
     "dask[array]",
+
+    # System resource monitoring (CPU/RAM in TUI monitor panel)
+    "psutil>=5.9",
 ]
 
 [project.optional-dependencies]

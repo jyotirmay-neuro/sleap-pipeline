@@ -66,6 +66,7 @@ class PipelineState:
                         f"(probable crash). Marking as 'failed'.")
                     info["status"] = "failed"
                     info["error"] = "Interrupted (crash or forced exit)"
+                    info["needs_cleanup"] = True
             self._save()
             logging.info(f"Pipeline state loaded from {self.state_path.name}")
         else:
@@ -141,6 +142,39 @@ class PipelineState:
     def reset_step(self, step_name: str) -> None:
         self._data["steps"][step_name] = {"status": "pending"}
         self._save()
+
+    def needs_cleanup(self, step_name: str) -> bool:
+        """True if a step crashed and its partial output should be cleared."""
+        return bool(
+            self._data["steps"].get(step_name, {}).get("needs_cleanup"))
+
+    def clear_cleanup_flag(self, step_name: str) -> None:
+        """Remove the needs_cleanup flag after output has been cleared."""
+        info = self._data["steps"].get(step_name, {})
+        info.pop("needs_cleanup", None)
+        self._save()
+
+    def invalidate_downstream(self, step_num: int) -> List[str]:
+        """Reset all steps after *step_num* to 'pending'.
+
+        Called when a step's output changes (rerun or restore) so that
+        downstream steps re-run with fresh upstream data.
+        Returns the list of step names that were reset.
+        """
+        reset_names: List[str] = []
+        for i, name in enumerate(STEP_NAMES):
+            if i + 1 <= step_num:
+                continue
+            status = self.get_status(name)
+            if status in ("complete", "failed"):
+                self._data["steps"][name] = {"status": "pending"}
+                reset_names.append(name)
+        if reset_names:
+            self._save()
+            logging.info(
+                f"Invalidated downstream steps: "
+                f"{', '.join(reset_names)}")
+        return reset_names
 
     # ── Queries ─────────────────────────────────────────────────────────────
 
