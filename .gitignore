@@ -33,6 +33,7 @@ CLAUDE.md
 .claude/commands/
 .claude/
 .claude.json
+.mcp.json
 
 # Cython built file
 src/sleap_pipeline/argos/_motion_detect_cy.c
