@@ -75,7 +75,10 @@ class ChunkMerger:
         merged : ndarray, shape (total_frames, max_animals, n_nodes, 2)
         canonical_nodes : list of str
         merge_stats : dict
-            Keys: ``n_boundaries``, ``n_links_made``, ``n_links_failed``.
+            n_boundaries: total chunk boundary count
+            n_links_made: boundaries where at least one track pair was matched
+            n_links_failed: boundaries where mapping was empty (includes
+                degenerate all-NaN boundaries — not all are true link failures)
         """
         if not chunk_arrays:
             raise ValueError("No chunks to merge.")
@@ -123,6 +126,8 @@ class ChunkMerger:
                 mapping = harmonise_ids(prev_med, next_med,
                                         all_nodes, self._max_link_dist)
                 merge_stats["n_boundaries"] += 1
+                # mapping is truthy if at least one track pair was linked;
+                # empty mapping covers both all-NaN chunks and true link failures
                 if mapping:
                     merge_stats["n_links_made"] += 1
                 else:

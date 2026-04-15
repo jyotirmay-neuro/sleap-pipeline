@@ -1,8 +1,19 @@
 # tests/test_stitch_qc.py
 import json
 from pathlib import Path
+import sys
+from unittest.mock import MagicMock
+
 import pytest
+import numpy as np
+
+# cv2 is a top-level import in utils.py (pulled in transitively by stitcher.py)
+# but is not needed by ChunkMerger.  Inject a stub so tests run without OpenCV.
+if "cv2" not in sys.modules:
+    sys.modules["cv2"] = MagicMock()
+
 from sleap_pipeline.stitch_qc import StitchQCReport
+from sleap_pipeline.stitcher import ChunkMerger
 
 
 def test_stitch_qc_report_defaults():
@@ -54,17 +65,6 @@ def test_overall_quality_poor():
     )
     assert r.overall_quality == "poor"
 
-
-import sys
-from unittest.mock import MagicMock
-import numpy as np
-
-# cv2 is a top-level import in utils.py (pulled in transitively by stitcher.py)
-# but is not needed by ChunkMerger.  Inject a stub so tests run without OpenCV.
-if "cv2" not in sys.modules:
-    sys.modules["cv2"] = MagicMock()
-
-from sleap_pipeline.stitcher import ChunkMerger
 
 _CFG = {
     "tracking": {"max_real_animals": 2},
