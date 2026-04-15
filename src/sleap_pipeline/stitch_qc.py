@@ -66,6 +66,58 @@ class StitchQCReport:
         logger.info(f"Stitch QC report saved: {path}")
 
     @classmethod
+    def build(
+        cls,
+        n_chunks: int,
+        merge_stats: dict,
+        stitch_stats: dict,
+        interp_stats: dict,
+        tracks_before_interp: "np.ndarray",
+        tracks_final: "np.ndarray",
+    ) -> "StitchQCReport":
+        """Construct from raw stats dicts collected during step05."""
+        import numpy as np
+
+        F, T = tracks_final.shape[:2]
+
+        nan_before: dict = {}
+        nan_final: dict = {}
+        interp_per_track: dict = {}
+        frags_per_track: dict = {}
+
+        for t in range(T):
+            nan_before[t] = float(
+                np.isnan(tracks_before_interp[:, t, 0, 0]).mean()
+                if F > 0 else 0.0
+            )
+            nan_final[t] = float(
+                np.isnan(tracks_final[:, t, 0, 0]).mean()
+                if F > 0 else 0.0
+            )
+            # Approximate interpolated frames per track from diff
+            was_nan = np.isnan(tracks_before_interp[:, t, 0, 0])
+            now_valid = ~np.isnan(tracks_final[:, t, 0, 0])
+            interp_per_track[t] = int((was_nan & now_valid).sum())
+            frags_per_track[t] = max(1, int(stitch_stats.get(
+                "n_fragments_in", T) // T))
+
+        return cls(
+            n_chunks=n_chunks,
+            n_boundaries=merge_stats.get("n_boundaries", 0),
+            n_links_made=merge_stats.get("n_links_made", 0),
+            n_links_failed=merge_stats.get("n_links_failed", 0),
+            fragments_per_track=frags_per_track,
+            nan_fraction_before_interp=nan_before,
+            nan_fraction_final=nan_final,
+            n_global_fragments_in=stitch_stats.get("n_fragments_in", 0),
+            n_global_links_made=stitch_stats.get("n_links_made", 0),
+            n_global_links_dropped=stitch_stats.get("n_fragments_dropped", 0),
+            interpolated_frames_per_track=interp_per_track,
+            mean_gap_size_frames=float(interp_stats.get("mean_gap_frames", 0.0)),
+            max_gap_size_frames=int(interp_stats.get("max_gap_frames", 0)),
+        )
+
+    @classmethod
     def load(cls, path: Path) -> "StitchQCReport":
         data = json.loads(path.read_text())
         # Restore int keys

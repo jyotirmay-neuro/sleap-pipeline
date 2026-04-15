@@ -120,3 +120,29 @@ def test_interpolate_gaps_returns_counts():
     filled, interp_stats = interpolate_gaps(tracks, max_gap=10)
     assert interp_stats["total_frames_interpolated"] == 3  # 3 frames × 1 track
     assert interp_stats["max_gap_frames"] == 3
+
+
+from sleap_pipeline.stitch_qc import StitchQCReport, QC_FILENAME
+
+
+def test_build_stitch_qc_report_from_stats():
+    """StitchQCReport.build() correctly aggregates stats dicts."""
+    merge_stats = {"n_boundaries": 2, "n_links_made": 2, "n_links_failed": 0}
+    stitch_stats = {"n_fragments_in": 6, "n_links_made": 3, "n_fragments_dropped": 3}
+    interp_stats = {"total_frames_interpolated": 45, "mean_gap_frames": 9.0,
+                    "max_gap_frames": 12}
+    tracks_final = np.ones((100, 2, 3, 2), dtype=np.float32)
+    tracks_final[10:15, 0, :, :] = np.nan  # 5 NaN frames track 0
+
+    report = StitchQCReport.build(
+        n_chunks=3,
+        merge_stats=merge_stats,
+        stitch_stats=stitch_stats,
+        interp_stats=interp_stats,
+        tracks_before_interp=tracks_final.copy(),
+        tracks_final=tracks_final,
+    )
+    assert report.n_chunks == 3
+    assert report.n_links_made == 2
+    assert report.n_global_links_made == 3
+    assert 0.0 < report.nan_fraction_before_interp[0] <= 0.1

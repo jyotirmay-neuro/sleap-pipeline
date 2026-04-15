@@ -37,7 +37,7 @@ from sleap_pipeline.stitcher import ChunkMerger, GlobalStitcher, interpolate_gap
 # ── Phase A: Stitch ──────────────────────────────────────────────────────────
 
 def _stitch(output_dir: Path, cfg: dict
-            ) -> Tuple[np.ndarray, List[str], Optional[object]]:
+            ) -> Tuple[np.ndarray, List[str], Optional[object], dict, dict, dict]:
     """Stitch all prediction chunks into a single shortened-video track array.
 
     Returns
@@ -45,6 +45,9 @@ def _stitch(output_dir: Path, cfg: dict
     tracks : ndarray (n_short_frames, n_tracks, n_nodes, 2)
     node_names : list[str]
     skeleton : sleap_io.Skeleton or None
+    merge_stats : dict
+    stitch_stats : dict
+    interp_stats : dict
     """
     pred_dir = output_dir / "sleap_predictions"
     slp_files = sorted(pred_dir.glob("*.predictions.slp"),
@@ -75,18 +78,18 @@ def _stitch(output_dir: Path, cfg: dict
             f"{data.shape[1]} tracks, {data.shape[2]} nodes")
 
     merger = ChunkMerger(cfg, node_names_hint=canonical_nodes)
-    merged, node_names, _merge_stats = merger.merge_from_arrays(chunk_arrays)
+    merged, node_names, merge_stats = merger.merge_from_arrays(chunk_arrays)
     logging.info(f"  Merged: {merged.shape}")
 
     stitcher = GlobalStitcher(node_names, cfg)
-    stitched, _stitch_stats = stitcher.stitch(merged)
+    stitched, stitch_stats = stitcher.stitch(merged)
     logging.info(f"  Stitched: {stitched.shape}")
 
     max_interp = cfg["interpolation"]["max_interp_frames"]
-    tracks, _interp_stats = interpolate_gaps(stitched, max_interp)
+    tracks, interp_stats = interpolate_gaps(stitched, max_interp)
     logging.info(f"  Interpolated gaps <= {max_interp} frames")
 
-    return tracks, node_names, skeleton
+    return tracks, node_names, skeleton, merge_stats, stitch_stats, interp_stats
 
 
 # ── Phase B: Reconstruct + gap-fill ─────────────────────────────────────────
@@ -271,7 +274,7 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
       ``interanimal_metrics.csv``, ``zone_transitions.csv``
     """
     # Phase A — stitch chunks
-    shortened_tracks, node_names, skeleton = _stitch(output_dir, cfg)
+    shortened_tracks, node_names, skeleton, merge_stats, stitch_stats, interp_stats = _stitch(output_dir, cfg)
     n_tracks = shortened_tracks.shape[1]
     track_names = [f"animal_{t}" for t in range(n_tracks)]
 
@@ -296,6 +299,25 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
 
     # Phase C — metrics CSVs
     _compute_metrics(full_tracks, node_names, output_dir, cfg)
+
+    # Build and save Stitch QC Report
+    from sleap_pipeline.stitch_qc import StitchQCReport
+    try:
+        n_chunks = len(list((output_dir / "sleap_predictions").glob("*.predictions.slp")))
+        qc = StitchQCReport.build(
+            n_chunks=n_chunks,
+            merge_stats=merge_stats,
+            stitch_stats=stitch_stats,
+            interp_stats=interp_stats,
+            tracks_before_interp=shortened_tracks,
+            tracks_final=full_tracks,
+        )
+        qc.save(output_dir / "data" / "stitch_qc.json")
+        from rich.console import Console
+        Console().print(qc.to_rich_table())
+    except Exception as exc:
+        import logging as _logging
+        _logging.warning(f"Stitch QC report failed (non-fatal): {exc}")
 
     logging.info("Step 5 complete: stitch + reconstruct + metrics done")
 
