@@ -53,3 +53,38 @@ def test_overall_quality_poor():
         mean_gap_size_frames=100.0, max_gap_size_frames=200,
     )
     assert r.overall_quality == "poor"
+
+
+import sys
+from unittest.mock import MagicMock
+import numpy as np
+
+# cv2 is a top-level import in utils.py (pulled in transitively by stitcher.py)
+# but is not needed by ChunkMerger.  Inject a stub so tests run without OpenCV.
+if "cv2" not in sys.modules:
+    sys.modules["cv2"] = MagicMock()
+
+from sleap_pipeline.stitcher import ChunkMerger
+
+_CFG = {
+    "tracking": {"max_real_animals": 2},
+    "chunk_matching": {"max_link_dist": 100.0},
+}
+
+
+def _make_chunk(n_frames=10, n_tracks=2, n_nodes=3, seed=0):
+    rng = np.random.RandomState(seed)
+    data = rng.rand(n_frames, n_tracks, n_nodes, 2).astype(np.float32) * 100
+    return {"data": data, "nodes": ["head", "thorax", "tail"]}
+
+
+def test_chunk_merger_returns_stats():
+    merger = ChunkMerger(_CFG)
+    chunks = [_make_chunk(seed=0), _make_chunk(seed=1), _make_chunk(seed=2)]
+    merged, nodes, merge_stats = merger.merge_from_arrays(chunks)
+    assert merged.shape[0] == 30  # 3 * 10 frames
+    assert "n_boundaries" in merge_stats
+    assert merge_stats["n_boundaries"] == 2
+    assert "n_links_made" in merge_stats
+    assert "n_links_failed" in merge_stats
+    assert merge_stats["n_links_made"] + merge_stats["n_links_failed"] == 2

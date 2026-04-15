@@ -62,7 +62,7 @@ class ChunkMerger:
         self._max_link_dist = cfg["chunk_matching"]["max_link_dist"]
 
     def merge_from_arrays(self, chunk_arrays: List[dict],
-                          ) -> Tuple[np.ndarray, List[str]]:
+                          ) -> Tuple[np.ndarray, List[str], dict]:
         """Merge pre-loaded chunk arrays.
 
         Parameters
@@ -74,6 +74,8 @@ class ChunkMerger:
         -------
         merged : ndarray, shape (total_frames, max_animals, n_nodes, 2)
         canonical_nodes : list of str
+        merge_stats : dict
+            Keys: ``n_boundaries``, ``n_links_made``, ``n_links_failed``.
         """
         if not chunk_arrays:
             raise ValueError("No chunks to merge.")
@@ -92,6 +94,7 @@ class ChunkMerger:
         n_nodes = len(all_nodes)
         merged_arrays: List[np.ndarray] = []
         prev_data = None
+        merge_stats = {"n_boundaries": 0, "n_links_made": 0, "n_links_failed": 0}
 
         for chunk_info in chunk_arrays:
             data = chunk_info["data"]
@@ -119,6 +122,11 @@ class ChunkMerger:
                     next_med = np.nanmedian(data[:window], axis=0)
                 mapping = harmonise_ids(prev_med, next_med,
                                         all_nodes, self._max_link_dist)
+                merge_stats["n_boundaries"] += 1
+                if mapping:
+                    merge_stats["n_links_made"] += 1
+                else:
+                    merge_stats["n_links_failed"] += 1
                 reordered = np.full_like(data, np.nan)
                 claimed: set = set()
                 for prev_id, curr_id in mapping.items():
@@ -138,7 +146,7 @@ class ChunkMerger:
 
         full = np.concatenate(merged_arrays, axis=0)
         logging.info(f"Merged array shape: {full.shape}")
-        return full, all_nodes
+        return full, all_nodes, merge_stats
 
 
 # ── GlobalStitcher ───────────────────────────────────────────────────────────

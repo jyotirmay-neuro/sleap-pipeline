@@ -75,7 +75,7 @@ def _stitch(output_dir: Path, cfg: dict
             f"{data.shape[1]} tracks, {data.shape[2]} nodes")
 
     merger = ChunkMerger(cfg, node_names_hint=canonical_nodes)
-    merged, node_names = merger.merge_from_arrays(chunk_arrays)
+    merged, node_names, _merge_stats = merger.merge_from_arrays(chunk_arrays)
     logging.info(f"  Merged: {merged.shape}")
 
     stitcher = GlobalStitcher(node_names, cfg)
