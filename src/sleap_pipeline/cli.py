@@ -153,6 +153,21 @@ def main(argv=None) -> int:
         print(f"Added canonical object: {args.canonical_add_object}")
         return 0
 
+    if args.stitch_qc:
+        from sleap_pipeline.stitch_qc import StitchQCReport, QC_FILENAME
+        from rich.console import Console
+        vid_dir = exp.get_video_dir(args.stitch_qc)
+        if vid_dir is None:
+            print(f"Video '{args.stitch_qc}' not found in experiment.")
+            return 1
+        qc_path = vid_dir / "data" / QC_FILENAME
+        if not qc_path.exists():
+            print(f"No stitch QC report found at {qc_path}. Run Step 5 first.")
+            return 1
+        qc = StitchQCReport.load(qc_path)
+        Console().print(qc.to_rich_table())
+        return 0
+
     # ── Video execution ──────────────────────────────────────────────────────
     if args.video:
         return _cmd_run_video(exp, args)
@@ -1109,6 +1124,8 @@ Utility:
                    help="List available metric columns")
     p.add_argument("--audit-report", action="store_true",
                    help="Generate provenance audit report")
+    p.add_argument("--stitch-qc", metavar="VID_ID",
+                   help="Print saved stitching QC report for a video.")
 
     # Utility
     p.add_argument("--init-config", action="store_true",
