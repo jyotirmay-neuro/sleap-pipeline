@@ -170,7 +170,52 @@ class MetricsCalculator:
                     row[f"facing_{oname}"] = facing
                     row[f"interacting_{oname}"] = inside or (in_vic and facing)
                 records.append(row)
-        return pd.DataFrame(records)
+
+        detected_df = pd.DataFrame(records)
+
+        # Build a full-range template covering every (frame, track_id) combo
+        all_frames = [f + frame_offset for f in range(n_frames)]
+        all_tracks = list(range(n_tracks))
+        template_rows = [
+            {"frame": fr, "track_id": tr, "time_sec": fr / self.fps}
+            for fr in all_frames
+            for tr in all_tracks
+        ]
+        template_df = pd.DataFrame(template_rows)
+
+        if detected_df.empty:
+            full_df = template_df.copy()
+            full_df["velocity_px_s"] = 0.0
+            full_df["angular_vel_deg_s"] = 0.0
+            full_df["freezing"] = True
+            full_df["zone"] = "None"
+            full_df["x_px"] = np.nan
+            full_df["y_px"] = np.nan
+            return full_df
+
+        # Left-merge: every template row gets detected values where available
+        full_df = template_df.merge(
+            detected_df.drop(columns=["time_sec"]),
+            on=["frame", "track_id"],
+            how="left",
+        )
+
+        # Zero-fill numeric motion fields for undetected frames
+        full_df["velocity_px_s"] = full_df["velocity_px_s"].fillna(0.0)
+        full_df["angular_vel_deg_s"] = full_df["angular_vel_deg_s"].fillna(0.0)
+        full_df["freezing"] = full_df["freezing"].fillna(True)
+        full_df["zone"] = full_df["zone"].fillna("None")
+        # x_px, y_px intentionally left as NaN for undetected frames
+
+        # Fill boolean flag columns for undetected frames
+        for col in full_df.columns:
+            if any(col.startswith(p) for p in [
+                "in_boundary_", "inside_", "in_vicinity_",
+                "facing_", "interacting_",
+            ]):
+                full_df[col] = full_df[col].fillna(False)
+
+        return full_df
 
     def _interanimal(self, tracks: np.ndarray,
                      perframe: pd.DataFrame) -> pd.DataFrame:

@@ -142,7 +142,7 @@ def save_corrected(
         tracks=slp_tracks,
         suggestions=suggestions,
         provenance={
-            "pipeline_step": "step08_visualization",
+            "pipeline_step": "step07_visualization",
             "n_corrected_frames": len(corrected_frames),
             "n_suggestions": len(suggestion_frames),
         },

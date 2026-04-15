@@ -18,7 +18,8 @@ import numpy as np
 
 
 def run(video_path: Path, output_dir: Path, vid_id: str = "",
-        config_path: Optional[Path] = None) -> Path:
+        config_path: Optional[Path] = None,
+        canonical: Optional[dict] = None) -> Path:
     """Launch the napari ROI selection GUI.
 
     Parameters
@@ -31,6 +32,10 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
         Display name for the session.
     config_path : Path, optional
         Override path for analysis_config.json.
+    canonical : dict, optional
+        Experiment-level canonical lists.  Expected keys:
+        ``"zones"`` and ``"objects"`` — each a list of allowed name strings.
+        When provided, zone/object naming is constrained to these lists.
 
     Returns
     -------
@@ -48,6 +53,9 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
     fps, frame = _read_first_frame(video_path)
     img_h, img_w = frame.shape[:2]
 
+    canonical_zones = (canonical or {}).get("zones", [])
+    canonical_objects = (canonical or {}).get("objects", [])
+
     viewer = napari.Viewer(title=f"Mark ROIs: {vid_id or video_path.stem}")
     viewer.add_image(frame, name="video_frame")
 
@@ -63,6 +71,10 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
         edge_width=3)
 
     print(f"\n>>> ACTION REQUIRED: {vid_id or video_path.stem} <<<")
+    if canonical_zones:
+        print(f"  Canonical zones: {canonical_zones}")
+    if canonical_objects:
+        print(f"  Canonical objects: {canonical_objects}")
     print("1. In 'Zones' layer, draw polygons for arena zones.")
     print("2. In 'Objects' layer, draw ellipses for objects of interest.")
     print("3. In 'Crop Region' layer, draw ONE rectangle for the crop area.")
@@ -71,7 +83,9 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
     napari.run()
 
     _save_config(cfg_path, zones_layer.data, objects_layer.data,
-                 crop_layer.data, fps, img_w, img_h)
+                 crop_layer.data, fps, img_w, img_h,
+                 canonical_zones=canonical_zones,
+                 canonical_objects=canonical_objects)
     return cfg_path
 
 
@@ -95,17 +109,46 @@ def _read_first_frame(video_path: Path):
     return fps, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
 
+def _prompt_name(label: str, canonical: List[str]) -> str:
+    """Prompt user for a name, enforcing canonical list when provided."""
+    if not canonical:
+        return input(f"  Name for {label}: ").strip()
+
+    print(f"  Name for {label}:")
+    for idx, opt in enumerate(canonical, 1):
+        print(f"    {idx}. {opt}")
+    print("    0. Enter custom name")
+    while True:
+        raw = input(f"  Choice [0-{len(canonical)}]: ").strip()
+        if raw.isdigit():
+            choice = int(raw)
+            if choice == 0:
+                custom = input("  Custom name: ").strip()
+                if custom:
+                    logging.warning(
+                        f"'{custom}' not in canonical list {canonical}. "
+                        "Added as-is; consider adding to experiment.yaml.")
+                    return custom
+            elif 1 <= choice <= len(canonical):
+                return canonical[choice - 1]
+        print(f"  Invalid — enter 0..{len(canonical)}.")
+
+
 def _save_config(cfg_path, zone_data, obj_data, crop_data, fps,
-                 img_w, img_h):
+                 img_w, img_h, canonical_zones: List[str] = None,
+                 canonical_objects: List[str] = None):
+    canonical_zones = canonical_zones or []
+    canonical_objects = canonical_objects or []
+
     print("\n--- Naming ROIs ---")
     zones = []
     for i, z in enumerate(zone_data):
-        name = input(f"  Name for Zone {i + 1}: ").strip()
+        name = _prompt_name(f"Zone {i + 1}", canonical_zones)
         zones.append({"name": name, "coordinates": z.tolist()})
 
     objects = []
     for i, o in enumerate(obj_data):
-        name = input(f"  Name for Object {i + 1}: ").strip()
+        name = _prompt_name(f"Object {i + 1}", canonical_objects)
         objects.append({"name": name, "coordinates": o.tolist()})
 
     crop_region = None

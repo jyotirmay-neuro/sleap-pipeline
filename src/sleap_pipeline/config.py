@@ -168,6 +168,14 @@ DEFAULTS: dict = {
         "output_codec": "mp4v",
         "arena_crop": True,
     },
+    # Experiment-level settings (multi-video mode)
+    "experiment": {
+        "expected_fps": None,          # float or None (checked at step02)
+        "fps_tolerance": 0.5,          # warn if |detected - expected| > tol
+        "accustomisation_sec": 0.0,    # default obs window start
+        "exp_duration_sec": None,      # None = full recording
+        "max_parallel_videos": 2,      # dispatcher worker count
+    },
 }
 
 CONFIG_FILENAME = "pipeline_config.yaml"
@@ -214,6 +222,38 @@ def load_config(search_dir: Optional[Path] = None) -> dict:
             return _deep_merge(DEFAULTS, user)
     logging.warning(f"{CONFIG_FILENAME} not found; using built-in defaults.")
     return DEFAULTS.copy()
+
+
+def load_with_override(base_path: Path,
+                       override_path: Optional[Path] = None) -> dict:
+    """Load config from *base_path*, optionally deep-merging a sparse override.
+
+    Used by the dispatcher to give each video its own merged config:
+    ``DEFAULTS → base_path (shared) → override_path (per-video sparse)``.
+
+    Parameters
+    ----------
+    base_path:
+        Shared experiment ``pipeline_config.yaml``.
+    override_path:
+        Per-video ``config_override.yaml`` (optional; may not exist).
+    """
+    if not base_path.exists():
+        logging.warning(f"Base config not found: {base_path}; using defaults.")
+        cfg = DEFAULTS.copy()
+    else:
+        with open(base_path, encoding="utf-8") as fh:
+            user = yaml.safe_load(fh) or {}
+        cfg = _deep_merge(DEFAULTS, user)
+        logging.debug(f"Config loaded from {base_path}")
+
+    if override_path and override_path.exists():
+        with open(override_path, encoding="utf-8") as fh:
+            override = yaml.safe_load(fh) or {}
+        cfg = _deep_merge(cfg, override)
+        logging.debug(f"Config override applied from {override_path}")
+
+    return cfg
 
 
 def archive_config(config_source_dir: Path, session_output_dir: Path) -> None:

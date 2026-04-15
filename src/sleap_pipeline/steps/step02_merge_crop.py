@@ -83,6 +83,39 @@ def _merge_chunks(video_files: List[Path],
     return merged_path
 
 
+# ── FPS detection + experiment cross-check ───────────────────────────────
+
+def _detect_and_check_fps(merged_path: Path, cfg: dict) -> float:
+    """Read FPS from merged video and warn on experiment mismatch.
+
+    Returns detected FPS (falls back to ``tracking.fps_fallback`` if
+    the video reports an unusable value).
+    """
+    import cv2
+    cap = cv2.VideoCapture(str(merged_path))
+    detected = cap.get(cv2.CAP_PROP_FPS)
+    cap.release()
+    fallback = cfg.get("tracking", {}).get("fps_fallback", 30.0)
+    if not detected or detected <= 0:
+        logging.warning(
+            f"Step 2: could not read FPS from {merged_path.name}; "
+            f"using fallback {fallback} fps.")
+        detected = fallback
+
+    exp_cfg = cfg.get("experiment", {})
+    expected = exp_cfg.get("expected_fps")
+    tolerance = exp_cfg.get("fps_tolerance", 0.5)
+
+    if expected is not None and abs(detected - expected) > tolerance:
+        logging.warning(
+            f"Step 2: detected FPS {detected:.3f} differs from experiment "
+            f"expected_fps {expected} (tolerance ±{tolerance}). "
+            "Processing continues — verify experiment.yaml if unexpected.")
+
+    logging.info(f"Step 2: detected FPS = {detected:.3f}")
+    return detected
+
+
 # ── Phase 2: Timestamp extraction + validation ────────────────────────────
 
 def _run_timestamp_check(merged_path: Path,
@@ -280,6 +313,9 @@ def run(video_folder: Path, output_dir: Path, cfg: dict,
 
     # Phase 1 — merge (no crop)
     merged_path = _merge_chunks(video_files, output_dir, cfg)
+
+    # FPS detection + experiment cross-check
+    _detect_and_check_fps(merged_path, cfg)
 
     # Phase 2 — timestamp extraction + validation
     _run_timestamp_check(merged_path, video_files, output_dir, cfg)

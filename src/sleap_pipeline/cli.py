@@ -53,130 +53,460 @@ from sleap_pipeline.utils import get_logger, make_output_dirs
 def main(argv=None) -> int:
     args = _parse_args(argv)
 
-    # --init-config: copy default config and exit
+    # ── Utility flags (exp-independent) ────────────────────────────────────
     if args.init_config:
         return _init_config()
-
-    # --check-deps: show dependency status and exit
     if args.check_deps:
         return _check_deps()
-
-    # --build-ext: build Cython extensions and exit
     if args.build_ext:
         return _build_ext()
 
-    if not args.main_dir or not args.video_folder:
-        print("Error: main_dir and video_folder are required.\n"
-              "Run with --help for usage.", file=sys.stderr)
+    # ── Experiment creation ─────────────────────────────────────────────────
+    if args.new:
+        return _cmd_new(args)
+
+    # ── Resolve experiment directory ─────────────────────────────────────────
+    from sleap_pipeline.experiment import Experiment
+
+    exp_dir: Path | None = None
+    if args.exp_dir:
+        exp_dir = Path(args.exp_dir).resolve()
+
+    # No exp_dir given — interactive prompt
+    if exp_dir is None:
+        exp_dir = _prompt_exp_dir()
+        if exp_dir is None:
+            return 1
+
+    # Validate it's an experiment
+    if not Experiment.is_experiment(exp_dir):
+        print(
+            f"Error: '{exp_dir}' is not an experiment directory "
+            "(no experiment.yaml found).\n"
+            "Create one with: sleap-pipeline --new <path> --name <name>",
+            file=sys.stderr,
+        )
         return 1
 
-    main_dir = Path(args.main_dir).resolve()
-    video_folder_name = args.video_folder
-    video_folder = main_dir / video_folder_name
+    exp = Experiment.load(exp_dir)
 
-    if not main_dir.exists():
-        print(f"Error: main_dir does not exist: {main_dir}", file=sys.stderr)
+    # ── Exp-level commands ───────────────────────────────────────────────────
+    if args.add_video:
+        return _cmd_add_video(exp, args)
+
+    if args.list_videos:
+        return _cmd_list_videos(exp)
+
+    if args.aggregate:
+        return _cmd_aggregate(exp)
+
+    if args.open_notebook:
+        return _cmd_open_notebook(exp, args.open_notebook)
+
+    if args.canonical_add_zone:
+        exp.add_canonical_zone(args.canonical_add_zone)
+        print(f"Added canonical zone: {args.canonical_add_zone}")
+        return 0
+
+    if args.canonical_add_object:
+        exp.add_canonical_object(args.canonical_add_object)
+        print(f"Added canonical object: {args.canonical_add_object}")
+        return 0
+
+    # ── Video execution ──────────────────────────────────────────────────────
+    if args.video:
+        return _cmd_run_video(exp, args)
+
+    # ── TUI or interactive menu ──────────────────────────────────────────────
+    if not args.no_tui:
+        return _launch_exp_menu(exp, args)
+
+    # No action specified
+    print(
+        "No action specified. Try:\n"
+        f"  sleap-pipeline {exp_dir} --list-videos\n"
+        f"  sleap-pipeline {exp_dir} --video all\n"
+        f"  sleap-pipeline {exp_dir} --add-video <src> --condition ctrl --rep 1",
+        file=sys.stderr,
+    )
+    return 1
+
+
+# ── Experiment-mode command handlers ────────────────────────────────────────
+
+def _prompt_exp_dir() -> "Path | None":
+    """Interactive prompt when no exp_dir given."""
+    from rich.prompt import Prompt
+    from sleap_pipeline.terminal_ui import console
+    from sleap_pipeline.experiment import Experiment
+
+    console.print(
+        "\n[bold cyan]SLEAP Pipeline[/bold cyan]\n"
+        "  [dim]n[/dim]  Create new experiment\n"
+        "  Or enter path to existing experiment directory\n"
+    )
+    choice = Prompt.ask("Open experiment or 'n' for new").strip()
+
+    if choice.lower() in ("n", "new"):
+        path_str = Prompt.ask("New experiment path").strip()
+        name = Prompt.ask("Experiment name").strip()
+        desc = Prompt.ask("Description (optional)", default="").strip()
+        exp_path = Path(path_str).resolve()
+        try:
+            Experiment.create(exp_path, name=name, description=desc)
+            console.print(f"[green]Created experiment at {exp_path}[/green]")
+            return exp_path
+        except Exception as exc:
+            console.print(f"[red]Error: {exc}[/red]")
+            return None
+    else:
+        p = Path(choice).resolve()
+        if not p.exists():
+            console.print(f"[red]Path not found: {p}[/red]")
+            return None
+        return p
+
+
+def _cmd_new(args) -> int:
+    """Handle --new flag."""
+    from sleap_pipeline.experiment import Experiment
+    from sleap_pipeline.terminal_ui import console
+
+    if not args.name:
+        print("Error: --name is required with --new", file=sys.stderr)
         return 1
 
-    # Output directory
-    output_dir = main_dir / f"{video_folder_name}_pipeline"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    dirs = make_output_dirs(output_dir)
+    exp_path = Path(args.new).resolve()
+    try:
+        Experiment.create(exp_path, name=args.name,
+                          description=args.desc or "")
+        console.print(
+            f"[green]✓[/green] Experiment created: [bold]{args.name}[/bold]\n"
+            f"  Path: {exp_path}\n\n"
+            f"Next: add videos with:\n"
+            f"  sleap-pipeline {exp_path} --add-video <src_dir> "
+            f"--condition <cond> --rep <n>")
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
-    # Logging
+
+def _cmd_add_video(exp, args) -> int:
+    """Handle --add-video flag."""
+    from sleap_pipeline.terminal_ui import console
+
+    if not args.condition:
+        print("Error: --condition is required with --add-video", file=sys.stderr)
+        return 1
+    if args.rep is None:
+        print("Error: --rep is required with --add-video", file=sys.stderr)
+        return 1
+
+    src = Path(args.add_video).resolve()
+    try:
+        vid_id = exp.add_video(
+            source_dir=src,
+            condition=args.condition,
+            replicate=args.rep,
+            label=args.label,
+        )
+        entry = exp.get_video(vid_id)
+        console.print(
+            f"[green]✓[/green] Added video [bold]{vid_id}[/bold]\n"
+            f"  Source:    {src}\n"
+            f"  Condition: {entry['condition']}  Rep: {entry['replicate']}\n"
+            f"  Dir:       {entry['dir_name']}\n\n"
+            f"Run step 1 (ROI) with:\n"
+            f"  sleap-pipeline {exp.root} --video {vid_id} --step 1")
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_list_videos(exp) -> int:
+    """Print video status table."""
+    from rich.table import Table
+    from sleap_pipeline.terminal_ui import console
+    from sleap_pipeline.pipeline_state import PipelineState, STEP_NAMES
+
+    console.print(
+        f"\n[bold]Experiment:[/bold] {exp.name}   "
+        f"[dim]({len(exp.list_videos())} videos)[/dim]")
+    console.print(f"[dim]Root: {exp.root}[/dim]\n")
+
+    table = Table(show_header=True, header_style="bold cyan",
+                  box=None, padding=(0, 1))
+    table.add_column("ID", style="bold")
+    table.add_column("Label")
+    table.add_column("Cond")
+    table.add_column("Rep")
+    table.add_column("FPS")
+    table.add_column("ROI")
+    table.add_column("Steps")
+    table.add_column("Status")
+
+    n_steps = len(STEP_NAMES)
+    for v in exp.list_videos():
+        vid_dir = exp.get_video_dir(v["id"])
+        has_roi = (vid_dir / "analysis_config.json").exists() if vid_dir else False
+
+        n_done = 0
+        status_str = "no dir"
+        if vid_dir and vid_dir.exists():
+            state = PipelineState(vid_dir, video_id=v["id"])
+            summ = state.summary()
+            n_done = sum(1 for s in summ.values() if s in ("complete", "skipped"))
+            resume = state.get_resume_step()
+            if n_done == n_steps:
+                status_str = "[green]complete[/green]"
+            elif any(s == "running" for s in summ.values()):
+                status_str = "[yellow]running[/yellow]"
+            elif any(s == "failed" for s in summ.values()):
+                status_str = "[red]failed[/red]"
+            elif not has_roi:
+                status_str = "[dim]needs ROI[/dim]"
+            else:
+                status_str = f"[dim]step {n_done+1}/{n_steps}[/dim]"
+        elif not has_roi:
+            status_str = "[dim]needs ROI[/dim]"
+
+        fps_str = (f"{v['detected_fps']:.1f}" if v.get("detected_fps")
+                   else "[dim]─[/dim]")
+        if v.get("fps_override_accepted"):
+            fps_str += "[yellow]⚠[/yellow]"
+
+        bar = ("█" * n_done + "░" * (n_steps - n_done))[:n_steps]
+
+        table.add_row(
+            v["id"],
+            v.get("label", ""),
+            v["condition"],
+            str(v["replicate"]),
+            fps_str,
+            "[green]✓[/green]" if has_roi else "[dim]─[/dim]",
+            f"{bar} {n_done}/{n_steps}",
+            status_str,
+        )
+
+    console.print(table)
+
+    # Aggregate staleness
+    if exp.aggregate_is_stale():
+        n = exp.stale_video_count()
+        console.print(
+            f"\n[yellow]Aggregate: STALE[/yellow] "
+            f"[dim]({n} video(s) newer than last build)[/dim]")
+    else:
+        console.print("\n[dim]Aggregate: up to date[/dim]")
+    return 0
+
+
+def _cmd_aggregate(exp) -> int:
+    """Rebuild aggregate CSVs and experiment notebook."""
+    from sleap_pipeline.aggregator import Aggregator
+    from sleap_pipeline.notebook_template import build_experiment_notebook
+    from sleap_pipeline.terminal_ui import console
+
+    console.print("[cyan]Building aggregate...[/cyan]")
+    agg = Aggregator(exp)
+    agg.build()
+
+    console.print("[cyan]Rebuilding experiment notebook...[/cyan]")
+    nb_path = build_experiment_notebook(exp)
+    console.print(
+        f"[green]✓[/green] Aggregate complete.\n"
+        f"  CSVs: {exp.aggregate_dir}\n"
+        f"  Notebook: {nb_path}\n\n"
+        f"Open with: sleap-pipeline {exp.root} --open-notebook experiment")
+    return 0
+
+
+def _cmd_open_notebook(exp, target: str) -> int:
+    """Open a per-video or experiment notebook."""
+    from sleap_pipeline.notebook_launcher import launch_notebook
+    from sleap_pipeline.notebook_template import (
+        build_experiment_notebook, build_per_video_notebook,
+    )
+
+    if target == "experiment":
+        nb_path = exp.aggregate_dir / "experiment_notebook.ipynb"
+        if not nb_path.exists():
+            nb_path = build_experiment_notebook(exp)
+    else:
+        vid_dir = exp.get_video_dir(target)
+        if vid_dir is None:
+            print(f"Error: video '{target}' not found in experiment.",
+                  file=sys.stderr)
+            return 1
+        nb_path = vid_dir / "notebook.ipynb"
+        if not nb_path.exists():
+            nb_path = build_per_video_notebook(exp, target)
+
+    try:
+        launch_notebook(nb_path)
+        return 0
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_run_video(exp, args) -> int:
+    """Route --video selection to dispatcher or single-video headless."""
+    from sleap_pipeline.terminal_ui import console
+
+    selection = args.video
+
+    # Resolve step range
+    from_step = args.from_step or (args.step if args.step else None)
+    to_step = args.to_step or (args.step if args.step else None)
+
+    # Single video + step flags → headless single-step run
+    if selection not in ("all",) and "," not in selection and "=" not in selection:
+        # Might be single vid ID
+        vids = exp.resolve_selection(selection)
+        if len(vids) == 1 and (args.step or args.from_step or args.to_step):
+            return _run_single_video_headless(
+                exp, vids[0]["id"], args,
+                from_step=from_step, to_step=to_step)
+
+    # Batch: use dispatcher
+    from sleap_pipeline.dispatcher import dispatch
+
+    cfg = exp._data.get("experiment", {})
+    max_parallel = (
+        args.max_parallel
+        or cfg.get("max_parallel_videos", 2)
+    )
+
+    console.print(
+        f"[cyan]Dispatching: {selection} "
+        f"(max_parallel={max_parallel}, serial={args.serial})[/cyan]")
+
+    report = dispatch(
+        exp,
+        selection=selection,
+        max_parallel=max_parallel,
+        serial=args.serial,
+        from_step=from_step,
+        to_step=to_step,
+        force=args.force,
+    )
+
+    # Auto-aggregate if batch touched ≥2 videos
+    if len(report.succeeded) >= 2:
+        console.print("\n[dim]Auto-aggregating...[/dim]")
+        _cmd_aggregate(exp)
+
+    if not report.all_ok:
+        console.print(f"\n[red]{report.summary()}[/red]")
+        return 3
+    return 0
+
+
+def _run_single_video_headless(exp, vid_id: str, args,
+                                from_step=None, to_step=None) -> int:
+    """Run pipeline steps for a single video using the existing step machinery."""
+    from sleap_pipeline.config import load_with_override, ConfigManager
+    from sleap_pipeline.terminal_ui import console
+
+    entry = exp.get_video(vid_id)
+    if entry is None:
+        print(f"Error: video '{vid_id}' not found.", file=sys.stderr)
+        return 1
+
+    vid_dir = exp.get_video_dir(vid_id)
+    source_dir = Path(entry["source_dir"])
+    vid_dir.mkdir(parents=True, exist_ok=True)
+    dirs = make_output_dirs(vid_dir)
+
     log_file = dirs["logs"] / "pipeline.log"
     logger = get_logger("sleap_pipeline", log_file)
     logging.getLogger().handlers = logger.handlers
     logging.getLogger().setLevel(logging.INFO)
 
-    # Pipeline state (must exist before ConfigManager for metadata storage)
-    state = PipelineState(output_dir, session_id=video_folder_name)
+    state = PipelineState(vid_dir, session_id=entry["label"],
+                          video_id=vid_id)
+    cfg = load_with_override(
+        exp.shared_config_path(), exp.video_override_path(vid_id))
 
-    # Config — managed via ConfigManager
-    config_mgr = ConfigManager(output_dir, state=state)
+    config_mgr = ConfigManager(vid_dir, state=state)
 
-    # Migrate any legacy timestamped configs from old archive_config()
-    config_mgr.migrate_legacy_configs()
-
-    # Import external config if --config provided
-    if args.config:
-        config_mgr.import_config(Path(args.config).resolve())
-
-    # Ensure base config exists (creates from defaults on first run)
-    cfg, is_new_config = config_mgr.ensure_base_config()
-
-    # Create initial snapshot if none exists yet
-    if not config_mgr.active_snapshot_id:
-        config_mgr.snapshot()
-
-    # Load the active snapshot (merged with defaults)
-    cfg = config_mgr.load_active()
-
-    # --list-steps
-    if args.list_steps:
-        state.print_status()
-        return 0
-
-    # --audit-report: generate human-readable audit file and exit
-    if args.audit_report:
-        return _generate_audit_report(output_dir, state, config_mgr)
-
-    # Determine step range
-    from_step, to_step = 1, 10
-    if args.step:
-        from_step = to_step = args.step
-    if args.from_step:
-        from_step = args.from_step
-    if args.to_step:
-        to_step = args.to_step
-
-    # --list-variables
-    if args.list_variables:
-        return _list_variables(output_dir, cfg)
-
-    # --validate
-    if args.validate:
-        return _validate(state, from_step, to_step)
-
-    # Decide mode: TUI (interactive) vs direct (headless)
-    has_exec_flags = args.step or args.from_step or args.to_step or args.force
-    use_tui = not has_exec_flags and not args.no_tui
-
-    if use_tui:
-        return _launch_tui(
-            main_dir, video_folder, video_folder_name,
-            output_dir, dirs, cfg, state, config_mgr, is_new_config)
-
-    # Direct (headless) mode — first-run prompt
-    if is_new_config:
-        from sleap_pipeline.terminal_ui import console
-        console.print(
-            f"\n[bold yellow]First run detected.[/bold yellow]\n"
-            f"A default config has been created at:\n"
-            f"  [cyan]{config_mgr.base_config_path}[/cyan]\n\n"
-            f"Please review and edit it (especially model paths), "
-            f"then rerun.\n")
-        return 0
-
-    # Direct mode — run with rich-styled output
-    from sleap_pipeline.terminal_ui import pipeline_banner
-    pipeline_banner(__version__, video_folder_name, output_dir,
-                    from_step, to_step)
-    logging.info(f"sleap-pipeline v{__version__}")
-    logging.info(f"Session: {video_folder_name}")
-    logging.info(f"Output:  {output_dir}")
-    logging.info(f"Config:  {config_mgr.active_snapshot_id}")
-    logging.info(f"Steps:   {from_step} -> {to_step}")
+    fstep = from_step or 1
+    tstep = to_step or len(VALID_STEP_NUMS)
 
     return _run_pipeline(
-        state, cfg, config_mgr, main_dir, video_folder, output_dir, dirs,
-        from_step, to_step, args.force)
+        state, cfg, config_mgr,
+        source_dir.parent, source_dir, vid_dir, dirs,
+        fstep, tstep, args.force)
+
+
+def _launch_exp_menu(exp, args) -> int:
+    """Rich-based interactive experiment menu."""
+    from rich.prompt import Prompt
+    from sleap_pipeline.terminal_ui import console
+
+    while True:
+        console.print(
+            f"\n[bold cyan]Experiment:[/bold cyan] {exp.name}\n"
+            f"  [dim]{exp.root}[/dim]\n"
+        )
+        console.print(
+            "  [bold]1[/bold] Run pipeline\n"
+            "  [bold]2[/bold] Add video\n"
+            "  [bold]3[/bold] Set/edit ROI for a video\n"
+            "  [bold]4[/bold] View status\n"
+            "  [bold]5[/bold] Aggregate + build experiment notebook\n"
+            "  [bold]6[/bold] Open notebook\n"
+            "  [bold]7[/bold] Exit\n"
+        )
+        choice = Prompt.ask("Choice", choices=["1","2","3","4","5","6","7"],
+                            default="7").strip()
+
+        if choice == "1":
+            sel = Prompt.ask("Video selection (all | vid01 | cond=ctrl)",
+                             default="all")
+            args.video = sel
+            args.serial = False
+            args.max_parallel = None
+            _cmd_run_video(exp, args)
+        elif choice == "2":
+            src = Prompt.ask("Source directory").strip()
+            cond = Prompt.ask("Condition").strip()
+            rep_str = Prompt.ask("Replicate number").strip()
+            label = Prompt.ask("Label (optional, Enter to skip)", default="").strip()
+            args.add_video = src
+            args.condition = cond
+            args.rep = int(rep_str)
+            args.label = label or None
+            _cmd_add_video(exp, args)
+        elif choice == "3":
+            vid_id = Prompt.ask("Video ID for ROI selection").strip()
+            args.video = vid_id
+            args.step = 1
+            args.from_step = None
+            args.to_step = None
+            _cmd_run_video(exp, args)
+        elif choice == "4":
+            _cmd_list_videos(exp)
+        elif choice == "5":
+            _cmd_aggregate(exp)
+        elif choice == "6":
+            target = Prompt.ask(
+                "Notebook (video ID or 'experiment')",
+                default="experiment").strip()
+            _cmd_open_notebook(exp, target)
+        elif choice == "7":
+            break
+
+    return 0
 
 
 def _launch_tui(main_dir, video_folder, video_folder_name,
                 output_dir, dirs, cfg, state, config_mgr,
                 is_new_config=False) -> int:
-    """Launch the interactive Textual TUI."""
+    """Launch the interactive Textual TUI (single-video session mode)."""
     from sleap_pipeline.tui.app import PipelineApp
 
     app = PipelineApp(
@@ -474,61 +804,26 @@ def _step04(ctx: _PipelineContext, state: PipelineState, **kw):
 
 
 def _step05(ctx: _PipelineContext, state: PipelineState, **kw):
+    """Stitch + reconstruct + metrics (self-contained)."""
     from sleap_pipeline.steps import step05_stitch_merge
-    ctx._find_slp_files()
-    ctx._find_merged_video()
-    if not ctx.slp_files:
-        raise RuntimeError("No .slp files found. Run Step 4 first.")
-    tracks, nodes, slp = step05_stitch_merge.run(
-        ctx.slp_files, ctx.output_dir, ctx.cfg,
-        video_path=ctx.merged_video)
-    ctx.shortened_tracks = tracks
-    ctx.node_names = nodes
-    return [str(slp)]
+    step05_stitch_merge.run(ctx.output_dir, ctx.cfg, state=state)
+    return ["stitched_shortened_tracks.slp", "full_length_tracks.slp",
+            "metrics_*.csv"]
 
 
 def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step06_reconstruct
-    ctx._load_shortened_tracks()
-    ctx._load_frame_remap()
-    ctx._load_transform()
-    ctx._find_merged_video()
-    if ctx.shortened_tracks is None:
-        raise RuntimeError("No shortened tracks found. Run Step 5 first.")
-    if ctx.frame_remap is None:
-        raise RuntimeError("No frame remap found. Run Step 3 first.")
-    suffix = kw.get("suffix", "")
-    full, slp = step06_reconstruct.run(
-        ctx.shortened_tracks, ctx.node_names, ctx.frame_remap,
-        ctx.output_dir, ctx.cfg,
-        transform=ctx.transform, merged_video=ctx.merged_video,
-        suffix=suffix)
-    ctx.full_tracks = full
-    return [str(slp)]
+    """Generate per-video notebook."""
+    from sleap_pipeline.steps import step06_notebook
+    exp = getattr(ctx, "exp", None)
+    vid_id = getattr(ctx, "vid_id", "")
+    nb = step06_notebook.run(ctx.output_dir, ctx.cfg, state=state,
+                             exp=exp, vid_id=vid_id)
+    return [str(nb)]
 
 
 def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step07_metrics
-    ctx._load_full_tracks()
-    ctx._load_shortened_tracks()
-    ctx._load_transform()
-    ctx._load_analysis_config()
-
-    tracks = ctx.full_tracks if ctx.full_tracks is not None else ctx.shortened_tracks
-    if tracks is None:
-        raise RuntimeError("No tracks found. Run Step 5 or 6 first.")
-    ctx._find_merged_video()
-    fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
-
-    step07_metrics.run(
-        tracks, ctx.node_names, ctx.output_dir, ctx.cfg,
-        ctx.transform, fps, ctx.zones, ctx.objects,
-        merged_video=ctx.merged_video)
-    return ["metrics + plots"]
-
-
-def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step08_visualization
+    """Interactive napari track review/correction."""
+    from sleap_pipeline.steps import step07_visualization
     ctx._load_shortened_tracks()
     ctx._find_chunk_videos()
     if ctx.shortened_tracks is None:
@@ -539,7 +834,7 @@ def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
     fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
     slp_path = ctx.output_dir / "data" / "stitched_shortened_tracks.slp"
 
-    corrected, changes_made, corrected_frames = step08_visualization.run(
+    corrected, changes_made, corrected_frames = step07_visualization.run(
         slp_path=slp_path,
         video_path=vid,
         output_dir=ctx.output_dir,
@@ -557,107 +852,42 @@ def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
 
 
 def _prompt_regenerate_post_edit(ctx: _PipelineContext, state: PipelineState):
-    """Ask whether to regenerate downstream outputs after track corrections.
-
-    Post-edit outputs are saved with '_post_edit' suffix so the original
-    pre-correction metrics and plots are preserved for comparison.
-    """
+    """Ask whether to re-run Step 5 (stitch+reconstruct+metrics) after edits."""
     from sleap_pipeline.terminal_ui import console
-    console.print()
     from rich.panel import Panel
+    console.print()
     console.print(Panel(
         "[bold yellow]Tracks were modified during correction.[/bold yellow]\n"
-        "Downstream outputs (reconstruction, metrics, plots) are now stale.\n\n"
-        "[bold]Post-edit outputs will be saved alongside originals:[/bold]\n"
-        "  full_length_tracks_post_edit.slp\n"
-        "  metrics_perframe_post_edit.csv\n"
-        "  plots/post_edit/\n\n"
+        "Step 5 outputs (full-length tracks, metric CSVs) are now stale.\n\n"
         "[bold]Options:[/bold]\n"
-        "  [green]y[/green] Regenerate now  (re-runs Steps 6-7 with _post_edit suffix)\n"
-        "  [dim]n[/dim] Skip for now    (regenerate later with "
-        "--from-step 6 --to-step 7 --force)",
+        "  [green]y[/green] Regenerate now  (re-runs Step 5 with corrected tracks)\n"
+        "  [dim]n[/dim] Skip for now    (regenerate later with --step 5 --force)",
         title="Track Correction — Post-Edit", border_style="yellow", width=70))
 
     try:
-        answer = input("\nRegenerate post-edit outputs now? [y/N]: ").strip().lower()
+        answer = input("\nRegenerate Step 5 now? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = "n"
 
     if answer in ("y", "yes"):
-        logging.info("Regenerating post-edit outputs (Steps 6-7)...")
+        logging.info("Regenerating Step 5 post-edit...")
         try:
-            # Step 6 with post_edit suffix
-            from sleap_pipeline.steps import step06_reconstruct
-            ctx._load_frame_remap()
-            ctx._load_transform()
-            ctx._find_merged_video()
-            full, slp = step06_reconstruct.run(
-                ctx.shortened_tracks, ctx.node_names, ctx.frame_remap,
-                ctx.output_dir, ctx.cfg,
-                transform=ctx.transform, merged_video=ctx.merged_video,
-                suffix="_post_edit")
-            ctx.full_tracks = full
-            logging.info("Step 6 (reconstruct post-edit): complete")
-
-            # Step 7 with post_edit suffix
-            from sleap_pipeline.steps import step07_metrics
-            ctx._load_analysis_config()
-            fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
-            step07_metrics.run(
-                ctx.full_tracks, ctx.node_names, ctx.output_dir, ctx.cfg,
-                ctx.transform, fps, ctx.zones, ctx.objects,
-                merged_video=ctx.merged_video,
-                suffix="_post_edit")
-            logging.info("Step 7 (metrics post-edit): complete")
-
-            console.print(
-                "\n[green]Post-edit Steps 6-7 complete.[/green]\n"
-                "[dim]Compare pre- and post-edit outputs to assess "
-                "correction impact.[/dim]")
+            from sleap_pipeline.steps import step05_stitch_merge
+            step05_stitch_merge.run(ctx.output_dir, ctx.cfg, state=state)
+            console.print("\n[green]Step 5 post-edit complete.[/green]")
         except Exception as exc:
             logging.error(f"Post-edit regeneration failed: {exc}")
             console.print(f"\n[red]Regeneration failed: {exc}[/red]")
-            console.print("[dim]You can retry later with: "
-                          "--from-step 7 --to-step 8 --force[/dim]")
     else:
         logging.info("Skipping post-edit regeneration (user deferred).")
-        console.print("\n[dim]Skipped. When ready, regenerate with:[/dim]")
-        console.print("[dim]  sleap-pipeline <main_dir> <video_folder> "
-                      "--from-step 6 --to-step 7 --force[/dim]")
-
-
-def _step09(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step09_labelled_video
-    ctx._load_shortened_tracks()
-    ctx._load_full_tracks()
-    ctx._load_transform()
-    ctx._find_chunk_videos()
-    ctx._find_merged_video()
-    if ctx.shortened_tracks is None:
-        raise RuntimeError("No shortened tracks found. Run Step 5 first.")
-    vid = ctx.chunk_videos[0] if ctx.chunk_videos else ctx.merged_video
-    fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
-    gen_full = ctx.cfg.get("pipeline", {}).get("generate_full_length_video", False)
-    outputs = step09_labelled_video.run(
-        ctx.shortened_tracks, ctx.node_names, vid,
-        ctx.output_dir, ctx.cfg, ctx.transform, fps,
-        generate_full=gen_full,
-        full_tracks=ctx.full_tracks,
-        full_video=ctx.merged_video)
-    return [str(p) for p in outputs]
-
-
-def _step10(ctx: _PipelineContext, state: PipelineState, **kw):
-    from sleap_pipeline.steps import step10_notebook
-    vid_id = ctx.video_folder.name if ctx.video_folder else ""
-    nb_path = step10_notebook.run(ctx.output_dir, ctx.cfg, vid_id=vid_id)
-    return [str(nb_path)]
+        console.print(
+            "\n[dim]Skipped. Regenerate later with --step 5 --force[/dim]")
 
 
 # Register step functions
 STEP_FUNCS = {
-    1: _step01, 2: _step02, 3: _step03, 4: _step04, 5: _step05,
-    6: _step06, 7: _step07, 8: _step08, 9: _step09, 10: _step10,
+    1: _step01, 2: _step02, 3: _step03, 4: _step04,
+    5: _step05, 6: _step06, 7: _step07,
 }
 
 
@@ -759,40 +989,105 @@ def _init_config() -> int:
 def _parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="sleap-pipeline",
-        description="End-to-end multi-animal pose tracking pipeline with SLEAP")
-    p.add_argument("main_dir", nargs="?",
-                   help="Parent directory containing video folders")
-    p.add_argument("video_folder", nargs="?",
-                   help="Video folder name within main_dir")
+        description="End-to-end multi-animal pose tracking pipeline with SLEAP",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Experiment mode (multi-video):
+  sleap-pipeline                            # interactive: prompt new/existing
+  sleap-pipeline <exp_dir>                  # open experiment TUI
+  sleap-pipeline --new <path> --name <n>    # create new experiment
+  sleap-pipeline <exp> --list-videos        # show video status table
+  sleap-pipeline <exp> --add-video <src> --condition ctrl --rep 1
+  sleap-pipeline <exp> --video all          # run all videos (parallel)
+  sleap-pipeline <exp> --video vid01        # run single video headless
+  sleap-pipeline <exp> --aggregate          # rebuild aggregate CSVs + notebook
+  sleap-pipeline <exp> --open-notebook vid01
+  sleap-pipeline <exp> --open-notebook experiment
+
+Utility:
+  sleap-pipeline --check-deps | --init-config | --build-ext | --version
+""")
+
+    # Positional: optional experiment directory
+    p.add_argument("exp_dir", nargs="?",
+                   help="Experiment directory (contains experiment.yaml)")
+
+    # Experiment creation
+    p.add_argument("--new", metavar="PATH",
+                   help="Create a new experiment at PATH")
+    p.add_argument("--name", metavar="NAME",
+                   help="Experiment name (used with --new)")
+    p.add_argument("--desc", metavar="TEXT",
+                   help="Experiment description (used with --new)")
+
+    # Video management
+    p.add_argument("--add-video", metavar="SRC_DIR",
+                   help="Register a new video source directory")
+    p.add_argument("--condition", metavar="COND",
+                   help="Condition label for --add-video")
+    p.add_argument("--rep", type=int, metavar="N",
+                   help="Replicate number for --add-video")
+    p.add_argument("--label", metavar="LABEL",
+                   help="Optional label for --add-video")
+
+    # Execution
+    p.add_argument("--video", metavar="SELECTION",
+                   help="Video selection: all | vid01 | vid01,vid02 | cond=ctrl")
     p.add_argument("--step", type=int, metavar="N",
-                   help="Run only step N (1-10)")
+                   help="Run only step N")
     p.add_argument("--from-step", type=int, metavar="N",
                    help="Start from step N")
     p.add_argument("--to-step", type=int, metavar="N",
                    help="Run through step N")
     p.add_argument("--force", action="store_true",
                    help="Overwrite existing results")
+    p.add_argument("--serial", action="store_true",
+                   help="Disable parallel video execution")
+    p.add_argument("--max-parallel", type=int, metavar="N",
+                   help="Max parallel video workers (default from config)")
+
+    # Aggregation + notebooks
+    p.add_argument("--aggregate", action="store_true",
+                   help="Rebuild aggregate CSVs and experiment notebook")
+    p.add_argument("--open-notebook", metavar="TARGET",
+                   help="Open notebook: vid01 or 'experiment'")
+    p.add_argument("--list-videos", action="store_true",
+                   help="Show video status table")
+
+    # Canonical list management
+    p.add_argument("--canonical-add-zone", metavar="NAME",
+                   help="Append a zone name to experiment canonical list")
+    p.add_argument("--canonical-add-object", metavar="NAME",
+                   help="Append an object name to experiment canonical list")
+
+    # Config
     p.add_argument("--config", metavar="PATH",
                    help="Config file path")
-    p.add_argument("--init-config", action="store_true",
-                   help="Copy default config to current directory")
+    p.add_argument("--edit-config", action="store_true",
+                   help="Open config editor (TUI)")
+
+    # Status / info
     p.add_argument("--list-steps", action="store_true",
-                   help="Show step status and exit")
+                   help="Show step status for a single-video session (legacy)")
     p.add_argument("--validate", action="store_true",
                    help="Check prerequisites without running")
     p.add_argument("--list-variables", action="store_true",
-                   help="List available metric columns for custom formulas")
+                   help="List available metric columns")
+    p.add_argument("--audit-report", action="store_true",
+                   help="Generate provenance audit report")
+
+    # Utility
+    p.add_argument("--init-config", action="store_true",
+                   help="Copy default config to current directory")
     p.add_argument("--check-deps", action="store_true",
                    help="Check dependency status and exit")
     p.add_argument("--build-ext", action="store_true",
                    help="Build optional Cython acceleration extensions")
     p.add_argument("--no-tui", action="store_true",
-                   help="Force direct (headless) mode")
-    p.add_argument("--audit-report", action="store_true",
-                   help="Generate a human-readable audit/provenance "
-                        "report and exit")
+                   help="Force headless mode")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
+
     return p.parse_args(argv)
 
 

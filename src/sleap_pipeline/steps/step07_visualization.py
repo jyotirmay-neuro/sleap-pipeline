@@ -258,8 +258,8 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
         Frame indices where corrections were made.
     """
     import napari
-    from sleap_pipeline.steps.step08_changes import ChangeBuffer, Severity
-    from sleap_pipeline.steps.step08_widgets import (
+    from sleap_pipeline.steps.step07_changes import ChangeBuffer, Severity
+    from sleap_pipeline.steps.step07_widgets import (
         TimelineWidget, BreakpointListWidget, InstancePanelWidget,
         EditToolbar, HelpWidget,
     )
@@ -519,7 +519,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
             viewer.status = "Nothing to redo"
 
     def _on_save():
-        from sleap_pipeline.steps.step08_slp_bridge import (
+        from sleap_pipeline.steps.step07_slp_bridge import (
             save_corrected, get_corrected_frame_set,
         )
         corrected_frames = get_corrected_frame_set(
@@ -532,7 +532,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
             shutil.copy2(slp_out, backup)
             logging.info(f"Backed up original -> {backup.name}")
 
-        from sleap_pipeline.steps.step08_slp_bridge import load_for_review
+        from sleap_pipeline.steps.step07_slp_bridge import load_for_review
         try:
             _, _, orig_labels = load_for_review(
                 backup if backup.exists() else slp_out)
@@ -652,7 +652,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     napari.run()
 
     # Determine what changed
-    from sleap_pipeline.steps.step08_slp_bridge import get_corrected_frame_set
+    from sleap_pipeline.steps.step07_slp_bridge import get_corrected_frame_set
     corrected_frames = get_corrected_frame_set(buffer.original, buffer.working)
     changes_made = buffer.has_changes
 

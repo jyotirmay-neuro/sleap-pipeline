@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *.egg-info/
 dist/
@@ -40,12 +41,13 @@ src/sleap_pipeline/argos/_motion_detect_cy.c
 src/sleap_pipeline/argos/_motion_detect_cy.cpython-312-x86_64-linux-gnu.so
 src/sleap_pipeline/argos/_motion_detect_cy.pyx
 
-# Bun and qmd files
-node_modules/
-bun.lock
-index.ts
-package.json
-tsconfig.json
 
 skills-lock.json
 .agents/
+.code-graph/
+
+docs/
+artifacts/
+
+# Standalone workflow scripts (no install needed, scientific reference)
+workflow_scripts/

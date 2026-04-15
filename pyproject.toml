@@ -50,6 +50,9 @@ dependencies = [
     # Notebook generation
     "nbformat",
 
+    # File locking for parallel writes to experiment.yaml
+    "portalocker>=2.7",
+
     # Lazy video loading for napari
     "dask[array]",
 

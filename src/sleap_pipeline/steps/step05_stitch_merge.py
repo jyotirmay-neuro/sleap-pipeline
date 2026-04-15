@@ -1,51 +1,63 @@
-"""Step 6: Stitch and merge SLEAP prediction chunks.
+"""Step 5: Stitch chunks → reconstruct full-length tracks → compute metrics.
 
-Loads each chunk's .slp predictions, harmonises track IDs at chunk boundaries,
-runs global stitching, interpolates short gaps, and saves a unified .slp file.
+Three-phase step (previously three separate steps 5, 6, 7):
+
+Phase A — Stitch
+    Load ``.predictions.slp`` chunks, harmonise track IDs at boundaries,
+    run global stitching + gap interpolation.  Saves
+    ``data/stitched_shortened_tracks.slp``.
+
+Phase B — Reconstruct
+    Map stitched shortened tracks back to the original video frame indices
+    using the FrameRemap from Step 3.  Forward-fill removed frames so every
+    original frame has a position estimate.  Apply additional gap-fill to
+    handle SLEAP non-detections (Subproject A: continuous-time plot support).
+    Saves ``data/full_length_tracks.slp``.
+
+Phase C — Metrics
+    Run MetricsCalculator on the full-length tracks and write metric CSVs.
+    No static plots are generated here — all visualisation lives in the
+    notebook (Step 6).
 """
 
+import json
 import logging
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
-import sleap_io
 
+from sleap_pipeline.frame_remap import FrameRemap
 from sleap_pipeline.io_utils import (
-    load_slp_to_array, numpy_to_labels, save_slp,
+    load_slp_to_array, numpy_to_labels, save_slp, save_csvs,
 )
 from sleap_pipeline.stitcher import ChunkMerger, GlobalStitcher, interpolate_gaps
 
 
-def run(slp_files: List[Path], output_dir: Path, cfg: dict,
-        video_path: Optional[Path] = None,
-        ) -> Tuple[np.ndarray, List[str], Path]:
-    """Stitch chunk predictions into a unified .slp file.
+# ── Phase A: Stitch ──────────────────────────────────────────────────────────
 
-    Parameters
-    ----------
-    slp_files : list of Path
-        ``.predictions.slp`` files from Step 4.
-    output_dir : Path
-        Session output directory.
-    cfg : dict
-        Pipeline config.
-    video_path : Path, optional
-        Video to reference in the output .slp file.
+def _stitch(output_dir: Path, cfg: dict
+            ) -> Tuple[np.ndarray, List[str], Optional[object]]:
+    """Stitch all prediction chunks into a single shortened-video track array.
 
     Returns
     -------
-    tracks : ndarray, shape (n_frames, n_tracks, n_nodes, 2)
-    node_names : list of str
-    slp_path : Path
-        Path to the saved .slp file.
+    tracks : ndarray (n_short_frames, n_tracks, n_nodes, 2)
+    node_names : list[str]
+    skeleton : sleap_io.Skeleton or None
     """
-    max_animals = cfg["tracking"]["max_real_animals"]
+    pred_dir = output_dir / "sleap_predictions"
+    slp_files = sorted(pred_dir.glob("*.predictions.slp"),
+                       key=lambda p: p.stem)
+    if not slp_files:
+        raise RuntimeError(
+            f"No .predictions.slp files found in {pred_dir}. "
+            "Run Step 4 first.")
 
-    # Load all chunks
-    logging.info(f"Step 6: loading {len(slp_files)} prediction chunks")
+    max_animals = cfg["tracking"]["max_real_animals"]
+    logging.info(f"Phase A: loading {len(slp_files)} prediction chunk(s)")
+
     chunk_arrays = []
-    chunk_labels = []
     canonical_nodes = None
     skeleton = None
 
@@ -58,40 +70,250 @@ def run(slp_files: List[Path], output_dir: Path, cfg: dict,
         if skeleton is None and labels.skeletons:
             skeleton = labels.skeletons[0]
         chunk_arrays.append({"data": data, "nodes": nodes})
-        chunk_labels.append(labels)
         logging.info(
             f"  Chunk {i}: {data.shape[0]} frames, "
             f"{data.shape[1]} tracks, {data.shape[2]} nodes")
 
-    # Merge chunks with ID harmonisation
     merger = ChunkMerger(cfg, node_names_hint=canonical_nodes)
     merged, node_names = merger.merge_from_arrays(chunk_arrays)
-    logging.info(f"  Merged shape: {merged.shape}")
+    logging.info(f"  Merged: {merged.shape}")
 
-    # Global stitching
     stitcher = GlobalStitcher(node_names, cfg)
     stitched = stitcher.stitch(merged)
-    logging.info(f"  Stitched shape: {stitched.shape}")
+    logging.info(f"  Stitched: {stitched.shape}")
 
-    # Interpolate short gaps
     max_interp = cfg["interpolation"]["max_interp_frames"]
     tracks = interpolate_gaps(stitched, max_interp)
     logging.info(f"  Interpolated gaps <= {max_interp} frames")
 
-    # Build track names from config animal count
-    n_tracks = tracks.shape[1]
-    track_names = [f"animal_{t}" for t in range(n_tracks)]
+    return tracks, node_names, skeleton
 
-    # Save as .slp
-    labels_out = numpy_to_labels(
+
+# ── Phase B: Reconstruct + gap-fill ─────────────────────────────────────────
+
+def _gap_fill_tracks(tracks: np.ndarray) -> np.ndarray:
+    """Forward- then backward-fill NaN positions across all tracks/nodes.
+
+    Handles SLEAP non-detections so every frame has a position estimate,
+    producing continuous time-series in metric CSVs and notebook plots.
+
+    Parameters
+    ----------
+    tracks : ndarray, shape (F, T, N, 2)
+
+    Returns
+    -------
+    filled : ndarray, same shape
+    """
+    filled = tracks.copy()
+    F, T, N, _ = filled.shape
+
+    for t in range(T):
+        for n in range(N):
+            x = filled[:, t, n, 0]
+            y = filled[:, t, n, 1]
+
+            # Forward-fill
+            last_x, last_y = np.nan, np.nan
+            for f in range(F):
+                if not np.isnan(x[f]):
+                    last_x, last_y = x[f], y[f]
+                elif not np.isnan(last_x):
+                    filled[f, t, n, 0] = last_x
+                    filled[f, t, n, 1] = last_y
+
+            # Backward-fill leading NaNs
+            last_x, last_y = np.nan, np.nan
+            for f in range(F - 1, -1, -1):
+                if not np.isnan(filled[f, t, n, 0]):
+                    last_x, last_y = filled[f, t, n, 0], filled[f, t, n, 1]
+                elif not np.isnan(last_x):
+                    filled[f, t, n, 0] = last_x
+                    filled[f, t, n, 1] = last_y
+
+    return filled
+
+
+def _reconstruct(shortened_tracks: np.ndarray, output_dir: Path,
+                 cfg: dict, node_names: List[str],
+                 skeleton=None, track_names: Optional[List[str]] = None,
+                 video_path: Optional[Path] = None,
+                 ) -> np.ndarray:
+    """Map shortened tracks to full-length timeline and gap-fill.
+
+    Returns full_tracks ndarray (F_orig, T, N, 2).
+    """
+    remap_path = output_dir / "data" / "frame_remap.json"
+    if not remap_path.exists():
+        logging.warning(
+            "frame_remap.json not found — treating as identity remap.")
+        full_tracks = _gap_fill_tracks(shortened_tracks)
+        _save_full_tracks(full_tracks, node_names, output_dir,
+                          skeleton, track_names, video_path)
+        return full_tracks
+
+    remap = FrameRemap.load(remap_path)
+
+    if remap.is_identity:
+        logging.info("Phase B: identity remap — skipping frame expansion.")
+        full_tracks = _gap_fill_tracks(shortened_tracks)
+        _save_full_tracks(full_tracks, node_names, output_dir,
+                          skeleton, track_names, video_path)
+        return full_tracks
+
+    total_frames = remap.total_original_frames
+    n_short = shortened_tracks.shape[0]
+    _, n_tracks, n_nodes, n_dims = shortened_tracks.shape
+
+    logging.info(
+        f"Phase B: expanding {n_short} shortened frames → "
+        f"{total_frames} original frames")
+
+    full_tracks = np.full(
+        (total_frames, n_tracks, n_nodes, n_dims),
+        np.nan, dtype=shortened_tracks.dtype)
+
+    kept = remap.get_kept_frames()
+    n_place = min(len(kept), n_short)
+    for i in range(n_place):
+        orig_idx = kept[i]
+        if orig_idx < total_frames:
+            full_tracks[orig_idx] = shortened_tracks[i]
+
+    # Forward-fill removed frames (no-motion frames removed by Step 3)
+    n_filled = 0
+    for f in range(1, total_frames):
+        if np.all(np.isnan(full_tracks[f, :, :, 0])):
+            full_tracks[f] = full_tracks[f - 1]
+            n_filled += 1
+    logging.info(f"  Forward-filled {n_filled} removed frames")
+
+    # Gap-fill SLEAP non-detections (Subproject A)
+    full_tracks = _gap_fill_tracks(full_tracks)
+    logging.info("  Gap-filled SLEAP non-detections")
+
+    _save_full_tracks(full_tracks, node_names, output_dir,
+                      skeleton, track_names, video_path)
+    return full_tracks
+
+
+def _save_full_tracks(tracks: np.ndarray, node_names: List[str],
+                      output_dir: Path, skeleton, track_names, video_path):
+    from sleap_pipeline.io_utils import numpy_to_labels, save_slp
+    labels = numpy_to_labels(
         tracks, node_names,
         video_path=video_path,
         track_names=track_names,
         skeleton=skeleton,
         provenance={"pipeline_step": "step05_stitch_merge"},
     )
-    slp_out = output_dir / "data" / "stitched_shortened_tracks.slp"
-    save_slp(labels_out, slp_out)
+    slp_path = output_dir / "data" / "full_length_tracks.slp"
+    save_slp(labels, slp_path)
+    logging.info(
+        f"  Saved {slp_path.name} "
+        f"({tracks.shape[0]} frames, {tracks.nbytes / 1e6:.0f} MB)")
 
-    logging.info(f"Step 6 complete -> {slp_out.name}")
-    return tracks, node_names, slp_out
+
+# ── Phase C: Metrics ─────────────────────────────────────────────────────────
+
+def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
+                     output_dir: Path, cfg: dict) -> None:
+    """Compute all metric DataFrames and write CSVs. No static plots."""
+    from sleap_pipeline.coord_transform import CoordTransform
+    from sleap_pipeline.custom_metrics import CustomMetricsEngine
+    from sleap_pipeline.io_utils import save_csvs
+    from sleap_pipeline.metrics import MetricsCalculator
+
+    acfg_path = output_dir / "analysis_config.json"
+    if not acfg_path.exists():
+        logging.warning(
+            "analysis_config.json not found — skipping metrics.")
+        return
+
+    with open(acfg_path) as fh:
+        analysis_config = json.load(fh)
+
+    fps = (analysis_config.get("fps")
+           or cfg.get("tracking", {}).get("fps_fallback", 25.0))
+    analysis_config.setdefault("fps", fps)
+
+    crop = analysis_config.get("crop_region")
+    transform = CoordTransform(crop) if crop else None
+
+    logging.info(
+        f"Phase C: computing metrics "
+        f"({full_tracks.shape[0]} frames, {full_tracks.shape[1]} tracks, "
+        f"fps={fps})")
+
+    mc = MetricsCalculator(analysis_config, cfg, node_names, transform)
+    (perframe_df, rolling_df, cumulative_df, summary_df,
+     interanimal_df, zone_trans_df) = mc.compute(full_tracks)
+
+    cm_cfg = cfg.get("custom_metrics", {})
+    cm_engine = CustomMetricsEngine(cm_cfg)
+    if cm_engine.has_definitions:
+        errors = cm_engine.validate_config()
+        for err in errors:
+            logging.error(f"Custom metrics config error: {err}")
+        perframe_df = cm_engine.compute_perframe(perframe_df)
+        summary_df = cm_engine.compute_summary(summary_df)
+        interanimal_df = cm_engine.compute_interanimal(interanimal_df)
+
+    save_csvs(output_dir, perframe_df, rolling_df, cumulative_df,
+              summary_df, interanimal_df, zone_trans_df)
+    logging.info("Phase C complete: metric CSVs written")
+
+
+# ── Public entry point ────────────────────────────────────────────────────────
+
+def run(output_dir: Path, cfg: dict, state=None) -> None:
+    """Stitch, reconstruct, and compute metrics for one video session.
+
+    All inputs are discovered from *output_dir*:
+    - ``sleap_predictions/*.predictions.slp`` — chunk predictions
+    - ``data/frame_remap.json``               — shortened→original mapping
+    - ``data/analysis_config.json``            — zones, FPS, crop region
+
+    Outputs written to ``data/``:
+    - ``stitched_shortened_tracks.slp``
+    - ``full_length_tracks.slp``
+    - ``metrics_perframe.csv``, ``metrics_rolling.csv``,
+      ``metrics_cumulative.csv``, ``session_summary.csv``,
+      ``interanimal_metrics.csv``, ``zone_transitions.csv``
+    """
+    # Phase A — stitch chunks
+    shortened_tracks, node_names, skeleton = _stitch(output_dir, cfg)
+    n_tracks = shortened_tracks.shape[1]
+    track_names = [f"animal_{t}" for t in range(n_tracks)]
+
+    # Save shortened result
+    video_path = _find_video(output_dir)
+    labels_short = numpy_to_labels(
+        shortened_tracks, node_names,
+        video_path=video_path,
+        track_names=track_names,
+        skeleton=skeleton,
+        provenance={"pipeline_step": "step05_stitch_merge"},
+    )
+    slp_short = output_dir / "data" / "stitched_shortened_tracks.slp"
+    save_slp(labels_short, slp_short)
+    logging.info(f"Phase A complete -> {slp_short.name}")
+
+    # Phase B — reconstruct + gap-fill
+    full_tracks = _reconstruct(
+        shortened_tracks, output_dir, cfg,
+        node_names, skeleton, track_names, video_path)
+    logging.info("Phase B complete -> full_length_tracks.slp")
+
+    # Phase C — metrics CSVs
+    _compute_metrics(full_tracks, node_names, output_dir, cfg)
+
+    logging.info("Step 5 complete: stitch + reconstruct + metrics done")
+
+
+def _find_video(output_dir: Path) -> Optional[Path]:
+    for name in ("merged_cropped.mp4", "merged.mp4"):
+        p = output_dir / "videos" / name
+        if p.exists():
+            return p
+    return None

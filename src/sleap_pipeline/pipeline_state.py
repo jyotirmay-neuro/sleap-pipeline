@@ -14,18 +14,15 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
-# Canonical step names in execution order (10 steps)
+# Canonical step names in execution order (7 steps)
 STEP_NAMES: List[str] = [
     "step01_roi_selection",
     "step02_merge_crop",
     "step03_motion_detect",
     "step04_sleap_inference",
-    "step05_stitch_merge",
-    "step06_reconstruct",
-    "step07_metrics",
-    "step08_visualization",
-    "step09_labelled_video",
-    "step10_notebook",
+    "step05_stitch_merge",   # stitch + reconstruct + metrics CSVs
+    "step06_notebook",       # per-video Jupyter notebook
+    "step07_visualization",  # napari interactive correction
 ]
 
 # Map step number -> step name
@@ -34,7 +31,7 @@ STEP_NUM_TO_NAME: Dict[int, str] = {
 }
 
 # Valid step numbers (for iteration)
-VALID_STEP_NUMS: List[int] = list(range(1, 11))
+VALID_STEP_NUMS: List[int] = list(range(1, 8))
 
 VALID_STATUSES = {"pending", "running", "complete", "failed", "skipped"}
 
@@ -47,10 +44,12 @@ class PipelineState:
     Persists state as a JSON file in the session output directory.
     """
 
-    def __init__(self, session_dir: Path, session_id: str = "") -> None:
+    def __init__(self, session_dir: Path, session_id: str = "",
+                 video_id: str = "") -> None:
         self.session_dir = session_dir
         self.state_path = session_dir / STATE_FILENAME
         self.session_id = session_id or session_dir.name
+        self._video_id = video_id
         self._data: dict = {}
         self._load_or_init()
 
@@ -78,6 +77,8 @@ class PipelineState:
                     for name in STEP_NAMES
                 },
             }
+            if self._video_id:
+                self._data["video_id"] = self._video_id
             self._save()
 
     def _save(self) -> None:
