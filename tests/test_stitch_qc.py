@@ -22,7 +22,7 @@ def test_stitch_qc_report_defaults():
         max_gap_size_frames=12,
     )
     assert r.identity_consistency_score == 1.0  # 2 links made / 2 boundaries
-    assert r.overall_quality in ("good", "moderate", "poor")
+    assert r.overall_quality == "good"
 
 
 def test_stitch_qc_report_json_roundtrip(tmp_path):
@@ -39,6 +39,7 @@ def test_stitch_qc_report_json_roundtrip(tmp_path):
     loaded = StitchQCReport.load(p)
     assert loaded.n_chunks == r.n_chunks
     assert loaded.n_links_made == r.n_links_made
+    assert loaded.fragments_per_track == r.fragments_per_track
 
 
 def test_overall_quality_poor():
