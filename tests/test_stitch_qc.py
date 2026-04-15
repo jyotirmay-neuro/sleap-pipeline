@@ -122,7 +122,7 @@ def test_interpolate_gaps_returns_counts():
     assert interp_stats["max_gap_frames"] == 3
 
 
-from sleap_pipeline.stitch_qc import StitchQCReport, QC_FILENAME
+from sleap_pipeline.stitch_qc import StitchQCReport
 
 
 def test_build_stitch_qc_report_from_stats():
@@ -131,18 +131,25 @@ def test_build_stitch_qc_report_from_stats():
     stitch_stats = {"n_fragments_in": 6, "n_links_made": 3, "n_fragments_dropped": 3}
     interp_stats = {"total_frames_interpolated": 45, "mean_gap_frames": 9.0,
                     "max_gap_frames": 12}
-    tracks_final = np.ones((100, 2, 3, 2), dtype=np.float32)
-    tracks_final[10:15, 0, :, :] = np.nan  # 5 NaN frames track 0
+
+    # before: track 0 has NaN frames 10-14
+    tracks_before = np.ones((100, 2, 3, 2), dtype=np.float32)
+    tracks_before[10:15, 0, :, :] = np.nan
+
+    # after: NaNs filled (interpolated)
+    tracks_after = tracks_before.copy()
+    tracks_after[10:15, 0, :, :] = 1.0  # filled
 
     report = StitchQCReport.build(
         n_chunks=3,
         merge_stats=merge_stats,
         stitch_stats=stitch_stats,
         interp_stats=interp_stats,
-        tracks_before_interp=tracks_final.copy(),
-        tracks_final=tracks_final,
+        tracks_before_interp=tracks_before,
+        tracks_final=tracks_after,
     )
     assert report.n_chunks == 3
     assert report.n_links_made == 2
     assert report.n_global_links_made == 3
-    assert 0.0 < report.nan_fraction_before_interp[0] <= 0.1
+    assert report.nan_fraction_before_interp[0] > report.nan_fraction_final[0]  # interpolation improved NaN fraction
+    assert report.interpolated_frames_per_track[0] == 5  # 5 frames filled for track 0

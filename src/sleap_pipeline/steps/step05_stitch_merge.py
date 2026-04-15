@@ -303,7 +303,7 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     # Build and save Stitch QC Report
     from sleap_pipeline.stitch_qc import StitchQCReport
     try:
-        n_chunks = len(list((output_dir / "sleap_predictions").glob("*.predictions.slp")))
+        n_chunks = merge_stats.get("n_boundaries", 0) + 1
         qc = StitchQCReport.build(
             n_chunks=n_chunks,
             merge_stats=merge_stats,
@@ -316,8 +316,7 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
         from rich.console import Console
         Console().print(qc.to_rich_table())
     except Exception as exc:
-        import logging as _logging
-        _logging.warning(f"Stitch QC report failed (non-fatal): {exc}")
+        logging.warning(f"Stitch QC report failed (non-fatal): {exc}", exc_info=True)
 
     logging.info("Step 5 complete: stitch + reconstruct + metrics done")
 

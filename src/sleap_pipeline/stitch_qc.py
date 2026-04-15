@@ -85,6 +85,10 @@ class StitchQCReport:
         interp_per_track: dict = {}
         frags_per_track: dict = {}
 
+        # Note: nan_fraction_before_interp uses shortened-timeline frames;
+        # nan_fraction_final uses full-length reconstructed frames.
+        # These are on different timelines and are not directly comparable as
+        # absolute fractions, but both correctly reflect their respective state.
         for t in range(T):
             nan_before[t] = float(
                 np.isnan(tracks_before_interp[:, t, 0, 0]).mean()
@@ -97,7 +101,9 @@ class StitchQCReport:
             # Approximate interpolated frames per track from diff
             was_nan = np.isnan(tracks_before_interp[:, t, 0, 0])
             now_valid = ~np.isnan(tracks_final[:, t, 0, 0])
-            interp_per_track[t] = int((was_nan & now_valid).sum())
+            min_F = min(len(was_nan), len(now_valid))
+            interp_per_track[t] = int((was_nan[:min_F] & now_valid[:min_F]).sum())
+            # Approximation: n_fragments_in is total across all tracks; per-track distribution unknown
             frags_per_track[t] = max(1, int(stitch_stats.get(
                 "n_fragments_in", T) // T))
 
