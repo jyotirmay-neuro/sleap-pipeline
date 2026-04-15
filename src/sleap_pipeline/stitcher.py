@@ -167,16 +167,18 @@ class GlobalStitcher:
         self._head_weight = cfg["stitching"]["heading_weight"]
         self._no_link = cfg["stitching"]["no_link_cost"]
 
-    def stitch(self, tracks: np.ndarray) -> np.ndarray:
+    def stitch(self, tracks: np.ndarray) -> Tuple[np.ndarray, dict]:
+        stitch_stats: dict = {"n_fragments_in": 0, "n_links_made": 0, "n_fragments_dropped": 0}
         F, T, N, D = tracks.shape
         fragments = self._extract_fragments(tracks)
         n_frags = len(fragments)
+        stitch_stats["n_fragments_in"] = n_frags
         if n_frags == 0:
             logging.warning("No valid fragments found.")
-            return tracks[:, :self._max_animals]
+            return tracks[:, :self._max_animals], stitch_stats
         if not self._needs_stitching(fragments) and T <= self._max_animals:
             logging.info("No stitching needed.")
-            return tracks
+            return tracks, stitch_stats
         logging.info(f"Global stitching: {n_frags} fragments -> {self._max_animals} tracks")
         aug_cost, LARGE = self._build_cost_matrix(fragments)
         row_ind, col_ind = linear_sum_assignment(aug_cost)
@@ -184,6 +186,8 @@ class GlobalStitcher:
         for r, c in zip(row_ind, col_ind):
             if r < n_frags and c < n_frags and aug_cost[r, c] < LARGE / 2:
                 links[r] = c
+        stitch_stats["n_links_made"] = len(links)
+        stitch_stats["n_fragments_dropped"] = max(0, n_frags - len(links))
         logging.info(f"  {len(links)} linkable pairs found.")
         merged = self._follow_chains(fragments, links, tracks)
         merged.sort(key=lambda f: f["count"], reverse=True)
@@ -191,7 +195,7 @@ class GlobalStitcher:
         final = np.full((F, self._max_animals, N, D), np.nan, dtype=tracks.dtype)
         for new_id, frag in enumerate(top):
             final[:, new_id] = frag["data"]
-        return final
+        return final, stitch_stats
 
     def _needs_stitching(self, fragments) -> bool:
         for fa in fragments:
@@ -302,11 +306,14 @@ class GlobalStitcher:
 
 # ── Interpolation ────────────────────────────────────────────────────────────
 
-def interpolate_gaps(tracks: np.ndarray, max_frames: int) -> np.ndarray:
-    """Linearly interpolate interior NaN gaps up to *max_frames* long."""
+def interpolate_gaps(tracks: np.ndarray, max_gap: int) -> Tuple[np.ndarray, dict]:
+    """Linearly interpolate interior NaN gaps up to *max_gap* long."""
     clean = tracks.copy()
     nf, nt, nn, nd = clean.shape
     x_all = np.arange(nf)
+    total_interp = 0
+    max_gap_found = 0
+    n_gaps_found = 0
     for t in range(nt):
         for n in range(nn):
             for d in range(nd):
@@ -324,13 +331,22 @@ def interpolate_gaps(tracks: np.ndarray, max_frames: int) -> np.ndarray:
                                   np.where(np.diff(nan_idx) != 1)[0] + 1)
                 fill: List[int] = []
                 for grp in groups:
-                    if (len(grp) > 0 and len(grp) <= max_frames
+                    if (len(grp) > 0 and len(grp) <= max_gap
                             and grp[0] > 0 and grp[-1] < nf - 1):
+                        gap_len = len(grp)
+                        total_interp += gap_len
+                        if gap_len > max_gap_found:
+                            max_gap_found = gap_len
+                        n_gaps_found += 1
                         fill.extend(grp.tolist())
                 if fill:
                     idx = np.array(fill)
                     clean[idx, t, n, d] = fn(idx)
-    return clean
+    return clean, {
+        "total_frames_interpolated": total_interp,
+        "mean_gap_frames": total_interp / max(1, n_gaps_found),
+        "max_gap_frames": max_gap_found,
+    }
 
 
 # ── Bout / transition helpers ────────────────────────────────────────────────

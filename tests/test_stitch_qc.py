@@ -88,3 +88,35 @@ def test_chunk_merger_returns_stats():
     assert "n_links_made" in merge_stats
     assert "n_links_failed" in merge_stats
     assert merge_stats["n_links_made"] + merge_stats["n_links_failed"] == 2
+
+
+from sleap_pipeline.stitcher import GlobalStitcher, interpolate_gaps
+
+_STITCH_CFG = {
+    "tracking": {"max_real_animals": 2},
+    "stitching": {
+        "max_stitch_gap": 30,
+        "stitch_dist_thresh": 100.0,
+        "heading_weight": 50.0,
+        "no_link_cost": 1e6,
+    },
+}
+
+
+def test_global_stitcher_returns_stats():
+    rng = np.random.RandomState(0)
+    tracks = rng.rand(50, 3, 3, 2).astype(np.float32) * 100
+    stitcher = GlobalStitcher(["head", "thorax", "tail"], _STITCH_CFG)
+    stitched, stitch_stats = stitcher.stitch(tracks)
+    assert "n_fragments_in" in stitch_stats
+    assert "n_links_made" in stitch_stats
+    assert "n_fragments_dropped" in stitch_stats
+    assert stitched.shape[1] == 2  # max_real_animals
+
+
+def test_interpolate_gaps_returns_counts():
+    tracks = np.ones((20, 2, 3, 2), dtype=np.float32)
+    tracks[5:8, 0, :, :] = np.nan   # 3-frame gap
+    filled, interp_stats = interpolate_gaps(tracks, max_gap=10)
+    assert interp_stats["total_frames_interpolated"] >= 3
+    assert interp_stats["max_gap_frames"] >= 3

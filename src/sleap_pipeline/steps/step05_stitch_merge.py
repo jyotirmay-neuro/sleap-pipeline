@@ -79,11 +79,11 @@ def _stitch(output_dir: Path, cfg: dict
     logging.info(f"  Merged: {merged.shape}")
 
     stitcher = GlobalStitcher(node_names, cfg)
-    stitched = stitcher.stitch(merged)
+    stitched, _stitch_stats = stitcher.stitch(merged)
     logging.info(f"  Stitched: {stitched.shape}")
 
     max_interp = cfg["interpolation"]["max_interp_frames"]
-    tracks = interpolate_gaps(stitched, max_interp)
+    tracks, _interp_stats = interpolate_gaps(stitched, max_interp)
     logging.info(f"  Interpolated gaps <= {max_interp} frames")
 
     return tracks, node_names, skeleton
