@@ -40,10 +40,13 @@ DEFAULTS: dict = {
         "output_crf": 18,
     },
     # Step 2 sub-step: Timestamp validation
+    # Set enabled=False to skip OCR entirely.
+    # ocr_region is normally set via the Step 1 napari GUI; roi_width_px /
+    # roi_height_px are only used as a fallback when no region was drawn.
     "timestamp_validation": {
         "enabled": True,
-        "roi_width_px": 600,
-        "roi_height_px": 400,
+        "roi_width_px": 600,   # fallback: width of bottom-right OCR crop
+        "roi_height_px": 400,  # fallback: height of bottom-right OCR crop
         "max_drift_sec": 2.0,
     },
     # Step 3: Motion Detection (Argos capture parameters)

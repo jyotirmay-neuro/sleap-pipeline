@@ -762,7 +762,8 @@ def _step01(ctx: _PipelineContext, state: PipelineState, **kw):
     first_vid = _find_first_video(ctx.video_folder)
     cfg_path = step01_roi_selection.run(
         first_vid, ctx.output_dir,
-        vid_id=ctx.video_folder.name)
+        vid_id=ctx.video_folder.name,
+        pipeline_cfg=ctx.cfg)
     ctx._load_analysis_config()
     return [str(cfg_path)]
 
@@ -770,10 +771,13 @@ def _step01(ctx: _PipelineContext, state: PipelineState, **kw):
 def _step02(ctx: _PipelineContext, state: PipelineState, **kw):
     from sleap_pipeline.steps import step02_merge_crop
     ctx._load_analysis_config()
-    crop = (ctx.analysis_config or {}).get("crop_region")
+    ac = ctx.analysis_config or {}
+    crop = ac.get("crop_region")
+    ocr = ac.get("ocr_region")
     merged = step02_merge_crop.run(
         ctx.video_folder, ctx.output_dir, ctx.cfg,
-        crop_region=crop)
+        crop_region=crop,
+        ocr_region=ocr)
     ctx.merged_video = merged
     return [str(merged)]
 

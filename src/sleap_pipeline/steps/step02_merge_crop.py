@@ -121,15 +121,30 @@ def _detect_and_check_fps(merged_path: Path, cfg: dict) -> float:
 def _run_timestamp_check(merged_path: Path,
                          video_files: List[Path],
                          output_dir: Path,
-                         cfg: dict) -> None:
+                         cfg: dict,
+                         ocr_region: Optional[dict] = None) -> None:
     """OCR timestamps from the uncropped merge and validate integrity.
 
     Skipped (with a warning) if pytesseract / Tesseract is not installed.
+
+    Parameters
+    ----------
+    ocr_region : dict, optional
+        ``{"x0", "y0", "x1", "y1"}`` drawn in Step 1.  Required when
+        ``timestamp_validation.enabled`` is True — an error is raised if
+        it is absent and no fallback region was configured.
     """
     ts_cfg = cfg.get("timestamp_validation", {})
     if not ts_cfg.get("enabled", True):
         logging.info("Phase 2: timestamp validation disabled in config — skipping.")
         return
+
+    if ocr_region is None:
+        logging.warning(
+            "Phase 2: OCR enabled but no OCR region was marked in Step 1. "
+            "Falling back to bottom-right %dx%d px crop.",
+            ts_cfg.get("roi_width_px", 600),
+            ts_cfg.get("roi_height_px", 400))
 
     # Check for existing output (resume)
     csv_path = output_dir / "data" / "timestamp_data.csv"
@@ -185,6 +200,7 @@ def _run_timestamp_check(merged_path: Path,
         num_chunks=len(video_files),
         chunk_frame_counts=chunk_frame_counts,
         cfg=cfg,
+        ocr_region=ocr_region,
         progress_callback=_progress)
 
     if pbar is not None:
@@ -273,6 +289,7 @@ def _crop_video(merged_path: Path,
 
 def run(video_folder: Path, output_dir: Path, cfg: dict,
         crop_region: Optional[dict] = None,
+        ocr_region: Optional[dict] = None,
         video_suffix: str = ".mp4") -> Path:
     """Merge, validate timestamps, and crop raw video chunks.
 
@@ -286,7 +303,11 @@ def run(video_folder: Path, output_dir: Path, cfg: dict,
         Pipeline config (uses ``crop_merge``, ``video_merge``, and
         ``timestamp_validation`` sections).
     crop_region : dict, optional
-        ``{"x0", "y0", "x1", "y1"}`` from Step 1. If None, no crop.
+        ``{"x0", "y0", "x1", "y1"}`` arena crop from Step 1. If None, no crop.
+    ocr_region : dict, optional
+        ``{"x0", "y0", "x1", "y1"}`` timestamp OCR area from Step 1.
+        Required when ``timestamp_validation.enabled`` is True; falls back
+        to config ``roi_width_px``/``roi_height_px`` with a warning if absent.
     video_suffix : str
         File extension to look for (default ".mp4").
 
@@ -318,7 +339,8 @@ def run(video_folder: Path, output_dir: Path, cfg: dict,
     _detect_and_check_fps(merged_path, cfg)
 
     # Phase 2 — timestamp extraction + validation
-    _run_timestamp_check(merged_path, video_files, output_dir, cfg)
+    _run_timestamp_check(merged_path, video_files, output_dir, cfg,
+                         ocr_region=ocr_region)
 
     # Phase 3 — crop
     final_path = _crop_video(merged_path, output_dir, cfg, crop_region)

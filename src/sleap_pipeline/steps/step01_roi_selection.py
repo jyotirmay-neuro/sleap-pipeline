@@ -19,7 +19,8 @@ import numpy as np
 
 def run(video_path: Path, output_dir: Path, vid_id: str = "",
         config_path: Optional[Path] = None,
-        canonical: Optional[dict] = None) -> Path:
+        canonical: Optional[dict] = None,
+        pipeline_cfg: Optional[dict] = None) -> Path:
     """Launch the napari ROI selection GUI.
 
     Parameters
@@ -36,6 +37,9 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
         Experiment-level canonical lists.  Expected keys:
         ``"zones"`` and ``"objects"`` — each a list of allowed name strings.
         When provided, zone/object naming is constrained to these lists.
+    pipeline_cfg : dict, optional
+        Full pipeline config.  Used to determine whether timestamp OCR is
+        enabled so the GUI can show the appropriate instructions.
 
     Returns
     -------
@@ -55,6 +59,8 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
 
     canonical_zones = (canonical or {}).get("zones", [])
     canonical_objects = (canonical or {}).get("objects", [])
+    ocr_enabled = (pipeline_cfg or {}).get(
+        "timestamp_validation", {}).get("enabled", True)
 
     viewer = napari.Viewer(title=f"Mark ROIs: {vid_id or video_path.stem}")
     viewer.add_image(frame, name="video_frame")
@@ -69,6 +75,10 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
         name="Crop Region", shape_type="rectangle",
         edge_color="green", face_color=[0, 1, 0, 0.05],
         edge_width=3)
+    ocr_layer = viewer.add_shapes(
+        name="OCR Region", shape_type="rectangle",
+        edge_color="yellow", face_color=[1, 1, 0, 0.05],
+        edge_width=2)
 
     print(f"\n>>> ACTION REQUIRED: {vid_id or video_path.stem} <<<")
     if canonical_zones:
@@ -78,12 +88,26 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
     print("1. In 'Zones' layer, draw polygons for arena zones.")
     print("2. In 'Objects' layer, draw ellipses for objects of interest.")
     print("3. In 'Crop Region' layer, draw ONE rectangle for the crop area.")
-    print("4. Close napari when done.\n")
+    if ocr_enabled:
+        print("4. In 'OCR Region' layer, draw ONE rectangle around the "
+              "timestamp text (required — timestamp OCR is enabled).")
+        print("5. Close napari when done.\n")
+    else:
+        print("4. 'OCR Region' layer is optional (timestamp OCR is disabled).")
+        print("5. Close napari when done.\n")
 
     napari.run()
 
+    if ocr_enabled and len(ocr_layer.data) == 0:
+        raise RuntimeError(
+            "Timestamp OCR is enabled but no OCR region was drawn.\n"
+            "  Re-run Step 1 and draw a rectangle in the 'OCR Region' layer\n"
+            "  around the timestamp text area, OR disable OCR in the config:\n"
+            "    timestamp_validation:\n"
+            "      enabled: false")
+
     _save_config(cfg_path, zones_layer.data, objects_layer.data,
-                 crop_layer.data, fps, img_w, img_h,
+                 crop_layer.data, ocr_layer.data, fps, img_w, img_h,
                  canonical_zones=canonical_zones,
                  canonical_objects=canonical_objects)
     return cfg_path
@@ -134,7 +158,7 @@ def _prompt_name(label: str, canonical: List[str]) -> str:
         print(f"  Invalid — enter 0..{len(canonical)}.")
 
 
-def _save_config(cfg_path, zone_data, obj_data, crop_data, fps,
+def _save_config(cfg_path, zone_data, obj_data, crop_data, ocr_data, fps,
                  img_w, img_h, canonical_zones: List[str] = None,
                  canonical_objects: List[str] = None):
     canonical_zones = canonical_zones or []
@@ -164,11 +188,25 @@ def _save_config(cfg_path, zone_data, obj_data, crop_data, fps,
             "y1": min(img_h, int(np.max(rows))),
         }
 
+    ocr_region = None
+    if len(ocr_data) >= 1:
+        if len(ocr_data) > 1:
+            logging.warning("Multiple OCR rectangles drawn; using the first one.")
+        rect = ocr_data[0]  # shape (4, 2) — four corners in (row, col) order
+        rows, cols = rect[:, 0], rect[:, 1]
+        ocr_region = {
+            "x0": max(0, int(np.min(cols))),
+            "y0": max(0, int(np.min(rows))),
+            "x1": min(img_w, int(np.max(cols))),
+            "y1": min(img_h, int(np.max(rows))),
+        }
+
     cfg = {
         "fps": fps,
         "zones": zones,
         "objects": objects,
         "crop_region": crop_region,
+        "ocr_region": ocr_region,
         "image_width": img_w,
         "image_height": img_h,
     }

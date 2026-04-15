@@ -51,10 +51,22 @@ _TS_PATTERN = re.compile(
 # OCR helpers
 # ---------------------------------------------------------------------------
 
-def _extract_roi(frame: np.ndarray, roi_w: int = 600, roi_h: int = 400
-                 ) -> np.ndarray:
-    """Crop the bottom-right corner of *frame* for timestamp OCR."""
+def _extract_roi(frame: np.ndarray,
+                 ocr_region: Optional[dict] = None,
+                 roi_w: int = 600, roi_h: int = 400) -> np.ndarray:
+    """Crop the OCR region from *frame*.
+
+    If *ocr_region* is provided (``{"x0", "y0", "x1", "y1"}``), use those
+    exact pixel coordinates.  Otherwise fall back to a bottom-right crop of
+    *roi_w* × *roi_h*.
+    """
     h, w = frame.shape[:2]
+    if ocr_region:
+        x0 = max(0, int(ocr_region["x0"]))
+        y0 = max(0, int(ocr_region["y0"]))
+        x1 = min(w, int(ocr_region["x1"]))
+        y1 = min(h, int(ocr_region["y1"]))
+        return frame[y0:y1, x0:x1]
     x0 = max(w - roi_w, 0)
     y0 = max(h - roi_h, 0)
     return frame[y0:h, x0:w]
@@ -94,9 +106,11 @@ def _preprocess_for_ocr(roi: np.ndarray) -> np.ndarray:
     return binary
 
 
-def _ocr_timestamp(frame: np.ndarray, roi_w: int, roi_h: int
+def _ocr_timestamp(frame: np.ndarray,
+                   ocr_region: Optional[dict] = None,
+                   roi_w: int = 600, roi_h: int = 400,
                    ) -> Tuple[Optional[str], Optional[datetime]]:
-    """Extract and parse a timestamp from the bottom-right of *frame*.
+    """Extract and parse a timestamp from *frame*.
 
     Returns
     -------
@@ -105,7 +119,7 @@ def _ocr_timestamp(frame: np.ndarray, roi_w: int, roi_h: int
     parsed : datetime or None
         Parsed datetime if the pattern matched, else None.
     """
-    roi = _extract_roi(frame, roi_w, roi_h)
+    roi = _extract_roi(frame, ocr_region=ocr_region, roi_w=roi_w, roi_h=roi_h)
     processed = _preprocess_for_ocr(roi)
 
     # Tesseract config: PSM 7 = single text line (better than PSM 6 for
@@ -133,6 +147,7 @@ def _ocr_timestamp(frame: np.ndarray, roi_w: int, roi_h: int
 
 def extract_timestamps(video_path: Path,
                        output_dir: Path,
+                       ocr_region: Optional[dict] = None,
                        roi_w: int = 600,
                        roi_h: int = 400,
                        progress_callback=None,
@@ -145,8 +160,12 @@ def extract_timestamps(video_path: Path,
         Merged, uncropped video.
     output_dir : Path
         Session output directory (CSV goes into ``data/``).
+    ocr_region : dict, optional
+        Explicit ``{"x0", "y0", "x1", "y1"}`` pixel region for OCR, as saved
+        by Step 1.  When provided, *roi_w* / *roi_h* are ignored.
     roi_w, roi_h : int
-        Width and height of the bottom-right crop region for OCR.
+        Fallback: width and height of a bottom-right crop when no *ocr_region*
+        is supplied.
     progress_callback : callable, optional
         ``(current_frame, total_frames)`` for progress reporting.
 
@@ -175,7 +194,13 @@ def extract_timestamps(video_path: Path,
     logger.info(
         f"Timestamp extraction: {video_path.name} "
         f"({total_frames} frames, {width}x{height}, {fps:.2f} fps)")
-    logger.info(f"  OCR ROI: bottom-right {roi_w}x{roi_h} px")
+    if ocr_region:
+        logger.info(
+            f"  OCR ROI: explicit region "
+            f"({ocr_region['x0']},{ocr_region['y0']}) – "
+            f"({ocr_region['x1']},{ocr_region['y1']})")
+    else:
+        logger.info(f"  OCR ROI: bottom-right {roi_w}x{roi_h} px (fallback)")
 
     data_dir = output_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -196,7 +221,8 @@ def extract_timestamps(video_path: Path,
             if not ret or frame is None:
                 break
 
-            raw_text, parsed_dt = _ocr_timestamp(frame, roi_w, roi_h)
+            raw_text, parsed_dt = _ocr_timestamp(
+                frame, ocr_region=ocr_region, roi_w=roi_w, roi_h=roi_h)
 
             if parsed_dt is not None:
                 ts_str = parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -484,6 +510,7 @@ def run_timestamp_check(video_path: Path,
                         num_chunks: int,
                         chunk_frame_counts: List[int],
                         cfg: dict,
+                        ocr_region: Optional[dict] = None,
                         progress_callback=None,
                         ) -> Tuple[Path, Path]:
     """Extract timestamps and validate — single entry point for Step 2.
@@ -502,6 +529,9 @@ def run_timestamp_check(video_path: Path,
         Per-chunk frame counts.
     cfg : dict
         Pipeline config (uses ``timestamp_validation`` section).
+    ocr_region : dict, optional
+        Explicit ``{"x0", "y0", "x1", "y1"}`` from ``analysis_config.json``.
+        When provided, config fallback roi_width_px/roi_height_px are ignored.
     progress_callback : callable, optional
         ``(current, total)`` for progress bars.
 
@@ -517,6 +547,7 @@ def run_timestamp_check(video_path: Path,
 
     csv_path = extract_timestamps(
         video_path, output_dir,
+        ocr_region=ocr_region,
         roi_w=roi_w, roi_h=roi_h,
         progress_callback=progress_callback)
 
