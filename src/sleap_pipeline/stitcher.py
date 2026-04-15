@@ -315,6 +315,25 @@ def interpolate_gaps(tracks: np.ndarray, max_gap: int) -> Tuple[np.ndarray, dict
     max_gap_found = 0
     n_gaps_found = 0
     for t in range(nt):
+        # Identify gap frames at the track level (any node/dim is NaN).
+        # Counting happens here — once per (frame, track), not per (frame, track, node, dim).
+        nan_mask = np.any(np.isnan(clean[:, t, :, :]), axis=(-1, -2))  # shape (nf,)
+        if nan_mask.all() or not nan_mask.any():
+            pass  # no valid frames or no gaps — skip counting, still run interp below
+        else:
+            nan_idx = np.where(nan_mask)[0]
+            groups = np.split(nan_idx,
+                              np.where(np.diff(nan_idx) != 1)[0] + 1)
+            for grp in groups:
+                if (len(grp) > 0 and len(grp) <= max_gap
+                        and grp[0] > 0 and grp[-1] < nf - 1):
+                    gap_len = len(grp)
+                    total_interp += gap_len
+                    if gap_len > max_gap_found:
+                        max_gap_found = gap_len
+                    n_gaps_found += 1
+
+        # Perform the actual interpolation per (node, dim).
         for n in range(nn):
             for d in range(nd):
                 y = clean[:, t, n, d]
@@ -326,18 +345,13 @@ def interpolate_gaps(tracks: np.ndarray, max_gap: int) -> Tuple[np.ndarray, dict
                     continue
                 fn = interp1d(vx, vy, kind="linear",
                               bounds_error=False, fill_value=np.nan)
-                nan_idx = np.where(nans)[0]
-                groups = np.split(nan_idx,
-                                  np.where(np.diff(nan_idx) != 1)[0] + 1)
+                nan_idx_nd = np.where(nans)[0]
+                groups_nd = np.split(nan_idx_nd,
+                                     np.where(np.diff(nan_idx_nd) != 1)[0] + 1)
                 fill: List[int] = []
-                for grp in groups:
+                for grp in groups_nd:
                     if (len(grp) > 0 and len(grp) <= max_gap
                             and grp[0] > 0 and grp[-1] < nf - 1):
-                        gap_len = len(grp)
-                        total_interp += gap_len
-                        if gap_len > max_gap_found:
-                            max_gap_found = gap_len
-                        n_gaps_found += 1
                         fill.extend(grp.tolist())
                 if fill:
                     idx = np.array(fill)

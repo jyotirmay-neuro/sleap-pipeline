@@ -118,5 +118,5 @@ def test_interpolate_gaps_returns_counts():
     tracks = np.ones((20, 2, 3, 2), dtype=np.float32)
     tracks[5:8, 0, :, :] = np.nan   # 3-frame gap
     filled, interp_stats = interpolate_gaps(tracks, max_gap=10)
-    assert interp_stats["total_frames_interpolated"] >= 3
-    assert interp_stats["max_gap_frames"] >= 3
+    assert interp_stats["total_frames_interpolated"] == 3  # 3 frames × 1 track
+    assert interp_stats["max_gap_frames"] == 3
