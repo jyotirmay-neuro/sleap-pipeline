@@ -2,28 +2,45 @@
 
 Usage::
 
-    sleap-pipeline <main_dir> <video_folder> [OPTIONS]
-    python -m sleap_pipeline <main_dir> <video_folder> [OPTIONS]
+    sleap-pipeline <exp_dir> [OPTIONS]
+    python -m sleap_pipeline <exp_dir> [OPTIONS]
 
 Modes::
 
-    Interactive (TUI):  sleap-pipeline <main_dir> <video_folder>
-    Direct (headless):  sleap-pipeline <main_dir> <video_folder> --step N
+    Interactive (TUI):  sleap-pipeline <exp_dir>
+    Direct (headless):  sleap-pipeline <exp_dir> --video <sel> [--step N]
     Utility:            sleap-pipeline --check-deps / --init-config / --build-ext
 
-Options::
+Experiment setup::
 
-    --step N          Run only step N (1–10)
+    sleap-pipeline --new <path> --name <name>
+    sleap-pipeline <exp> --add-video <src> --condition <cond> --rep <n>
+    sleap-pipeline <exp> --edit-config
+
+Run options::
+
+    --video SEL       Video selection: all | vid01 | cond=ctrl | cond=ctrl,rep=1
+    --step N          Run only step N (1-7)
     --from-step N     Start from step N
     --to-step N       Run through step N
-    --force           Overwrite existing results
+    --force           Re-run steps even if complete
+    --serial          Disable parallel execution
+    --max-parallel N  Max parallel workers (default: 2)
     --config PATH     Config file path
+
+Utilities::
+
+    --list-steps      Show step status for selected video(s)
+    --list-variables  List metric columns for custom formulas
+    --audit-report    Generate pipeline audit report
+    --aggregate       Build cross-video aggregate metrics
+    --open-notebook   Open notebook (video ID or "experiment")
     --init-config     Copy default config to current directory
-    --list-steps      Show all steps and current status
-    --validate        Check prerequisites without running
-    --check-deps      Check all dependency status and exit
+    --check-deps      Check dependency status and exit
     --build-ext       Build optional Cython extensions
-    --no-tui          Force direct mode even without execution flags
+    --list-blocks     Show personal notebook blocks
+    --list-reference  Show shipped reference analysis scripts
+    --add-block NAME  Copy reference script to personal blocks dir
 """
 
 import argparse
@@ -60,6 +77,29 @@ def main(argv=None) -> int:
         return _check_deps()
     if args.build_ext:
         return _build_ext()
+    if args.list_blocks:
+        from sleap_pipeline.notebook_blocks import print_blocks_listing
+        print_blocks_listing()
+        return 0
+    if args.open_blocks_dir:
+        from sleap_pipeline.notebook_blocks import open_blocks_dir
+        open_blocks_dir()
+        return 0
+    if args.list_reference:
+        from sleap_pipeline.notebook_blocks import print_reference_listing
+        print_reference_listing()
+        return 0
+    if args.add_block:
+        from sleap_pipeline.notebook_blocks import add_block_from_reference
+        try:
+            dst = add_block_from_reference(
+                args.add_block,
+                overwrite=getattr(args, "overwrite_block", False))
+            print(f"Block added: {dst}")
+        except (FileNotFoundError, FileExistsError) as exc:
+            print(f"Error: {exc}")
+            return 1
+        return 0
 
     # ── Experiment creation ─────────────────────────────────────────────────
     if args.new:
@@ -935,17 +975,7 @@ def _list_variables(output_dir: Path, cfg: dict) -> int:
                 console.print(f"  {c}")
         else:
             console.print(f"\n[bold cyan]{scope}[/bold cyan] "
-                          f"[dim]\u2014 not yet computed, run Step 8 first[/dim]")
-
-    cm = cfg.get("custom_metrics", {})
-    custom_count = sum(len(cm.get(s, [])) for s in ("perframe", "summary", "interanimal"))
-    if custom_count:
-        console.print(f"\n[bold cyan]custom metrics[/bold cyan] "
-                      f"[dim]\u2014 {custom_count} defined in config[/dim]")
-        for scope in ("perframe", "summary", "interanimal"):
-            for d in cm.get(scope, []):
-                console.print(f"  [{scope}] {d.get('name', '?')}: "
-                              f"{d.get('formula', '?')}")
+                          f"[dim]\u2014 not yet computed, run Step 5 first[/dim]")
 
     if not found_any:
         console.print("\n[dim]Hint: run Step 8 first to generate metrics CSVs, "
@@ -1087,6 +1117,16 @@ Utility:
                    help="Check dependency status and exit")
     p.add_argument("--build-ext", action="store_true",
                    help="Build optional Cython acceleration extensions")
+    p.add_argument("--list-blocks", action="store_true",
+                   help="List user notebook blocks (~/.sleap_pipeline/blocks/)")
+    p.add_argument("--open-blocks-dir", action="store_true",
+                   help="Open the notebook blocks directory in file explorer")
+    p.add_argument("--list-reference", action="store_true",
+                   help="List shipped reference analysis scripts with citations")
+    p.add_argument("--add-block", metavar="NAME",
+                   help="Copy a reference script to your blocks library")
+    p.add_argument("--overwrite-block", action="store_true",
+                   help="Allow --add-block to overwrite an existing block")
     p.add_argument("--no-tui", action="store_true",
                    help="Force headless mode")
     p.add_argument("--version", action="version",

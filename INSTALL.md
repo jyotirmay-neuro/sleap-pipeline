@@ -1,6 +1,6 @@
 # Installation Guide
 
-This guide walks through setting up a complete environment for the SLEAP Tracking Pipeline. The instructions are written for Windows but apply to Linux/macOS with minor path adjustments.
+This guide walks through setting up a complete environment for the SLEAP Tracking Pipeline. Instructions apply to Windows, Linux, and macOS.
 
 The pipeline installs into **a single conda environment**. There is no need to create separate environments for different tools — all dependencies are compatible.
 
@@ -10,7 +10,7 @@ The pipeline installs into **a single conda environment**. There is no need to c
 
 Before you begin, ensure you have:
 
-1. **A CUDA-capable NVIDIA GPU** (required for SLEAP inference at reasonable speed)
+1. **CUDA-capable NVIDIA GPU** (required for SLEAP inference at reasonable speed)
 2. **NVIDIA drivers** installed and up to date
 3. **Conda** (Miniconda or Anaconda) — https://docs.conda.io/en/latest/miniconda.html
 4. **Git** — https://git-scm.com/downloads
@@ -126,27 +126,9 @@ sleap-pipeline --help
 
 ---
 
-## Step 5: Install Tesseract OCR Engine
+## Step 5: (Optional) Build Cython Acceleration
 
-Step 2 reads timestamps embedded in video frames to validate video integrity. This requires the Tesseract OCR engine:
-
-```bash
-conda install tesseract -c conda-forge -y
-```
-
-**Verify:**
-
-```bash
-python -c "import pytesseract; print(f'Tesseract: {pytesseract.get_tesseract_version()}')"
-```
-
-> **If you skip this:** The pipeline still works — timestamp validation is gracefully skipped with a warning. You can install Tesseract later and re-run Step 2 with `--force`.
-
----
-
-## Step 6: (Optional) Build Cython Acceleration
-
-The motion detection step can use a Cython-compiled extension for **~3–5× faster processing**. This requires a C compiler and Cython.
+The motion detection step can use a Cython-compiled extension for **~3-5× faster processing**. This requires a C compiler and Cython.
 
 Run the interactive build helper:
 
@@ -191,7 +173,7 @@ sleap-pipeline --build-ext
 
 ---
 
-## Step 7: Verify the Complete Environment
+## Step 6: Verify the Complete Environment
 
 Use the built-in dependency checker:
 
@@ -251,30 +233,6 @@ If this fails, install FFmpeg via conda:
 ```bash
 conda install ffmpeg -c conda-forge -y
 ```
-
----
-
-## Step 8: Initial Configuration
-
-Copy the default config to your working directory:
-
-```bash
-cd /path/to/your/experiment
-sleap-pipeline --init-config
-```
-
-This creates `pipeline_config.yaml`. **You must edit it** to set at minimum:
-
-```yaml
-sleap_inference:
-  centroid_model: "C:/path/to/your/centroid/model"
-  instance_model: "C:/path/to/your/instance/model"
-
-tracking:
-  max_real_animals: 2    # Number of animals in your experiment
-```
-
-All other parameters have sensible defaults. See the comments in `pipeline_config.yaml` for explanations of every option.
 
 ---
 
@@ -395,7 +353,7 @@ The Tesseract OCR engine is not installed. Install via conda:
 conda install tesseract -c conda-forge -y
 ```
 
-Then re-run Step 2: `sleap-pipeline <main_dir> <video_folder> --step 2 --force`
+Then re-run Step 2: `sleap-pipeline <exp_dir> --video all --from-step 2 --to-step 2 --force`
 
 ### Motion detection is slow (no Cython)
 
@@ -417,6 +375,34 @@ Then reopen your terminal (so compiler is on PATH) and run:
 ```bash
 sleap-pipeline --build-ext
 ```
+
+### Platform-Specific Notes
+
+**Linux (Ubuntu/Debian):**
+```bash
+# Install system dependencies
+sudo apt update
+sudo apt install build-essential gcc g++ ffmpeg tesseract-ocr xdg-utils
+```
+
+> **`xdg-utils`** provides `xdg-open`, used by `--open-blocks-dir` and `--edit-config` to open files in the system default application. Most desktop Linux installs already include it; omit if running headless.
+
+**macOS:**
+```bash
+# Install Xcode command line tools
+xcode-select --install
+
+# Install system dependencies via Homebrew
+brew install ffmpeg tesseract gcc
+
+# Install conda (if not already installed)
+brew install miniconda
+```
+
+**Windows:**
+- Use [Miniconda](https://docs.conda.io/en/latest/miniconda.html) — not Anaconda (path issues)
+- Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++" workload
+- Run commands from **Anaconda Prompt** or **PowerShell** (not CMD)
 
 ---
 
