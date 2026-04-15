@@ -1,4 +1,4 @@
-"""Step 9: Interactive track review and correction tool.
+"""Step 7: Interactive track review and correction tool.
 
 Provides a napari-based viewer with:
 - Skeleton overlays and trajectory trails (napari Tracks layer)
@@ -553,7 +553,7 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
             f"Saved: {n_corr} corrected frame(s), "
             f"{buffer.n_changes} edit(s)")
         logging.info(
-            f"Step 8 saved: {n_corr} corrected frames to {slp_out.name}")
+            f"Step 7 saved: {n_corr} corrected frames to {slp_out.name}")
 
     inst_panel.action_swap.connect(_on_swap)
     inst_panel.action_delete.connect(_on_delete)
@@ -657,10 +657,10 @@ def run(slp_path: Path, video_path: Path, output_dir: Path, cfg: dict,
     changes_made = buffer.has_changes
 
     if changes_made:
-        logging.info(f"Step 8: {buffer.n_changes} edits, "
+        logging.info(f"Step 7: {buffer.n_changes} edits, "
                      f"{len(corrected_frames)} frames modified")
     else:
-        logging.info("Step 8: no corrections made")
+        logging.info("Step 7: no corrections made")
 
     return buffer.working, changes_made, corrected_frames
 

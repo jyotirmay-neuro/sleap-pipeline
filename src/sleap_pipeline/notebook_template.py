@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from sleap_pipeline.experiment import Experiment
+from sleap_pipeline.notebook_blocks import load_blocks_for_notebook
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +213,19 @@ print("Uncomment the line above to save a figure.")
 """
     ))
 
+    # ── User block library ────────────────────────────────────────────────────
+    blocks = load_blocks_for_notebook("experiment")
+    if blocks:
+        cells.append(_anchor_cell("user_blocks"))
+        cells.append(_user_markdown(
+            "## Custom Blocks\n\n"
+            "Cells below are injected from your block library "
+            "(`~/.sleap_pipeline/blocks/`). "
+            "Edit freely — they are yours."
+        ))
+        for title, source in blocks:
+            cells.append(_user_code(f"# {title}\n{source}"))
+
     return cells
 
 
@@ -290,7 +304,7 @@ print(f"Per-frame rows: {{len(perframe)}}   Summary rows: {{len(summary)}}")
         anchor="setup",
     ))
 
-    # ── Trajectories (user) ───────────────────────────────────────────────────
+    # ── Trajectories & presence (user) ───────────────────────────────────────
     cells.append(_anchor_cell("trajectories"))
     cells.append(_user_markdown(
         "## Trajectories\n\nEdit freely — this cell is yours."
@@ -298,97 +312,161 @@ print(f"Per-frame rows: {{len(perframe)}}   Summary rows: {{len(summary)}}")
     cells.append(_user_code(
         """\
 if tracks is not None:
-    thorax_idx = node_names.index("thorax") if "thorax" in node_names else 0
+    ki = node_names.index("thorax") if "thorax" in node_names else 0
+    colours = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     ax = axes[0]
     for t, name in enumerate(track_names):
-        x = tracks[:, t, thorax_idx, 0]
-        y = tracks[:, t, thorax_idx, 1]
-        ax.plot(x, y, alpha=0.5, lw=0.4, label=name)
-    ax.set_title("All Trajectories")
-    ax.set_xlabel("X (px)"); ax.set_ylabel("Y (px)")
+        x = tracks[:, t, ki, 0]; y = tracks[:, t, ki, 1]
+        ax.plot(x, y, alpha=0.5, lw=0.5, color=colours[t % len(colours)], label=name)
+    ax.set_title("Trajectories"); ax.set_xlabel("X (px)"); ax.set_ylabel("Y (px)")
     ax.invert_yaxis(); ax.legend(fontsize=8)
-
     ax = axes[1]
     for t, name in enumerate(track_names):
-        valid = ~np.isnan(tracks[:, t, thorax_idx, 0])
-        ax.plot(np.where(valid)[0], [t] * valid.sum(), "|",
-                markersize=1, alpha=0.3, label=name)
-    ax.set_title("Track Presence Over Time")
-    ax.set_xlabel("Frame")
-    ax.set_yticks(range(len(track_names)))
-    ax.set_yticklabels(track_names)
+        valid = ~np.isnan(tracks[:, t, ki, 0])
+        ax.plot(np.where(valid)[0] / FPS, [t] * valid.sum(), "|",
+                ms=1, alpha=0.3, color=colours[t % len(colours)], label=name)
+    ax.set_title("Track Presence"); ax.set_xlabel("Time (s)")
+    ax.set_yticks(range(len(track_names))); ax.set_yticklabels(track_names)
     plt.tight_layout(); plt.show()
+else:
+    print("tracks is None — run pipeline steps first.")
 """
     ))
 
-    # ── Velocity (user) ───────────────────────────────────────────────────────
+    # ── Velocity & immobility (user) ─────────────────────────────────────────
     cells.append(_anchor_cell("velocity"))
     cells.append(_user_markdown(
-        "## Velocity\n\nEdit freely."
+        "## Velocity & Immobility\n\nEdit freely."
     ))
     cells.append(_user_code(
         """\
-if not perframe.empty and "velocity" in perframe.columns:
-    fig, axes = plt.subplots(1, 2, figsize=(14, 4))
+vel_col = "velocity_px_s" if "velocity_px_s" in perframe.columns else \
+          next((c for c in perframe.columns if "veloc" in c.lower()), None)
+if not perframe.empty and vel_col:
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4))
     # Time-series
     ax = axes[0]
-    if "animal_id" in perframe.columns:
-        for aid, grp in perframe.groupby("animal_id"):
-            ax.plot(grp.get("time_sec", grp.index), grp["velocity"],
-                    lw=0.6, alpha=0.7, label=str(aid))
-    else:
-        ax.plot(perframe.get("time_sec", perframe.index), perframe["velocity"], lw=0.6)
-    ax.set_xlabel("Time (s)"); ax.set_ylabel("Velocity (px/frame)")
-    ax.set_title("Velocity over time"); ax.legend(fontsize=8)
+    for tid, grp in perframe.groupby("track_id"):
+        lbl = track_names[tid] if tid < len(track_names) else f"track_{tid}"
+        ax.plot(grp["time_sec"], grp[vel_col], lw=0.5, alpha=0.7, label=lbl)
+    ax.set_xlabel("Time (s)"); ax.set_ylabel("Speed (px/s)")
+    ax.set_title("Speed over time"); ax.legend(fontsize=8)
     # Distribution
     ax = axes[1]
-    if "animal_id" in perframe.columns:
-        for aid, grp in perframe.groupby("animal_id"):
-            grp["velocity"].dropna().hist(bins=80, alpha=0.5, ax=ax, label=str(aid))
+    for tid, grp in perframe.groupby("track_id"):
+        lbl = track_names[tid] if tid < len(track_names) else f"track_{tid}"
+        grp[vel_col].dropna().hist(bins=60, alpha=0.55, ax=ax, label=lbl)
+    ax.set_xlabel("Speed (px/s)"); ax.set_ylabel("Count")
+    ax.set_title("Speed distribution"); ax.legend(fontsize=8)
+    # Immobility fraction per track
+    ax = axes[2]
+    if "freezing" in perframe.columns:
+        frz = perframe.groupby("track_id")["freezing"].mean()
+        labels = [track_names[t] if t < len(track_names) else f"track_{t}" for t in frz.index]
+        ax.bar(labels, frz.values * 100, alpha=0.8)
+        ax.set_ylabel("Immobility (%)"); ax.set_title("Immobility fraction")
+        ax.set_ylim(0, 100)
     else:
-        perframe["velocity"].dropna().hist(bins=80, ax=ax)
-    ax.set_xlabel("Velocity (px/frame)"); ax.set_ylabel("Count")
-    ax.set_title("Velocity distribution"); ax.legend(fontsize=8)
+        ax.set_title("(no freezing column)")
     plt.tight_layout(); plt.show()
 """
     ))
 
-    # ── Zone occupancy (user) ─────────────────────────────────────────────────
+    # ── Zone occupancy & spatial heatmap (user) ───────────────────────────────
     cells.append(_anchor_cell("zones"))
     cells.append(_user_markdown(
-        "## Zone Occupancy\n\nEdit freely."
+        "## Zone Occupancy & Heatmap\n\nEdit freely."
     ))
     cells.append(_user_code(
         """\
-if not perframe.empty:
-    zone_cols = [c for c in perframe.columns if c.startswith("zone_")]
-    if zone_cols:
-        occ = perframe[zone_cols].mean()
-        occ.plot.bar(figsize=(10, 4))
-        plt.title("Mean zone occupancy (fraction of time)")
-        plt.ylabel("Fraction"); plt.xticks(rotation=45, ha="right")
+if not perframe.empty and "zone" in perframe.columns:
+    zones = [z for z in perframe["zone"].unique() if z != "None"]
+    if zones:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        # Occupancy fraction per zone per animal
+        occ = perframe[perframe["zone"] != "None"].groupby(
+            ["track_id", "zone"]).size().unstack(fill_value=0)
+        occ = occ.div(perframe.groupby("track_id").size(), axis=0)
+        occ.index = [track_names[t] if t < len(track_names) else f"track_{t}" for t in occ.index]
+        occ.plot(kind="bar", ax=axes[0], alpha=0.8)
+        axes[0].set_title("Zone occupancy fraction"); axes[0].set_ylabel("Fraction")
+        axes[0].tick_params(axis="x", rotation=30); axes[0].legend(fontsize=8)
+        # Position heatmap (first animal)
+        if "x_px" in perframe.columns:
+            sub0 = perframe[perframe["track_id"] == perframe["track_id"].iloc[0]]
+            hm, xe, ye = np.histogram2d(
+                sub0["x_px"].dropna(), sub0["y_px"].dropna(), bins=40)
+            axes[1].imshow(hm.T, origin="lower", aspect="auto", cmap="hot",
+                           extent=[xe[0], xe[-1], ye[0], ye[-1]])
+            axes[1].set_title(f"Position heatmap — {sub0['track_id'].iloc[0]}")
+            axes[1].set_xlabel("X (px)"); axes[1].set_ylabel("Y (px)")
         plt.tight_layout(); plt.show()
     else:
-        print("No zone columns in perframe CSV.")
+        print("No zones defined. Draw zones in Step 1 ROI selection.")
+"""
+    ))
+
+    # ── Locomotion summary (user) ─────────────────────────────────────────────
+    cells.append(_anchor_cell("locomotion_summary"))
+    cells.append(_user_markdown(
+        "## Locomotion Summary\n\n"
+        "Path length, net displacement, straightness index per animal. Edit freely."
+    ))
+    cells.append(_user_code(
+        """\
+if tracks is not None:
+    ki = node_names.index("thorax") if "thorax" in node_names else 0
+    rows = []
+    for t, name in enumerate(track_names):
+        xy = tracks[:, t, ki, :]
+        valid = ~np.isnan(xy[:, 0])
+        if valid.sum() < 5:
+            continue
+        x, y = xy[valid, 0], xy[valid, 1]
+        L = float(np.sum(np.sqrt(np.diff(x)**2 + np.diff(y)**2)))
+        D = float(np.sqrt((x[-1]-x[0])**2 + (y[-1]-y[0])**2))
+        rows.append({"animal": name,
+                     "path_length_px": round(L, 1),
+                     "net_displacement_px": round(D, 1),
+                     "straightness_index": round(D/L if L > 0 else 0, 3),
+                     "tortuosity": round(L/max(D, 1), 2)})
+    df_loco = pd.DataFrame(rows).set_index("animal")
+    display(df_loco)
+    df_loco[["path_length_px", "net_displacement_px"]].plot(
+        kind="bar", figsize=(10, 4), alpha=0.8)
+    plt.title("Path length vs net displacement"); plt.tight_layout(); plt.show()
 """
     ))
 
     # ── Inter-animal (user) ───────────────────────────────────────────────────
     cells.append(_anchor_cell("interanimal"))
     cells.append(_user_markdown(
-        "## Inter-Animal Distance\n\nEdit freely."
+        "## Inter-Animal Distance & Proximity\n\nEdit freely."
     ))
     cells.append(_user_code(
         """\
-if not interanimal.empty:
-    dist_cols = [c for c in interanimal.columns if "dist" in c.lower()]
-    if dist_cols:
-        t_col = "time_sec" if "time_sec" in interanimal.columns else interanimal.index
-        interanimal.set_index(t_col)[dist_cols].plot(figsize=(12, 4), alpha=0.8)
-        plt.title("Inter-animal distance over time")
-        plt.xlabel("Time (s)"); plt.ylabel("Distance (px)")
-        plt.tight_layout(); plt.show()
+if not interanimal.empty and "distance_px" in interanimal.columns:
+    PROX_THRESH = 80  # px — adjust to your arena/animal size
+    fig, axes = plt.subplots(1, 2, figsize=(14, 4))
+    # Distance time-series per dyad
+    ax = axes[0]
+    for (a, b), grp in interanimal.groupby(["track_a", "track_b"]):
+        la = track_names[a] if a < len(track_names) else f"t{a}"
+        lb = track_names[b] if b < len(track_names) else f"t{b}"
+        ax.plot(grp["time_sec"], grp["distance_px"], lw=0.6, alpha=0.8, label=f"{la}↔{lb}")
+    ax.axhline(PROX_THRESH, color="r", ls="--", lw=1, label=f"prox={PROX_THRESH}px")
+    ax.set_xlabel("Time (s)"); ax.set_ylabel("Distance (px)")
+    ax.set_title("Inter-animal distance"); ax.legend(fontsize=8)
+    # Proximity time summary
+    ax = axes[1]
+    dyad_prox = interanimal.groupby(["track_a", "track_b"]).apply(
+        lambda g: (g["distance_px"] < PROX_THRESH).sum() / FPS)
+    labels = [f"t{a}↔t{b}" for a, b in dyad_prox.index]
+    ax.bar(labels, dyad_prox.values, alpha=0.8)
+    ax.set_ylabel("Proximity time (s)"); ax.set_title(f"Time within {PROX_THRESH}px")
+    ax.tick_params(axis="x", rotation=30)
+    plt.tight_layout(); plt.show()
 """
     ))
 
@@ -397,7 +475,30 @@ if not interanimal.empty:
     cells.append(_user_markdown(
         "## Session Summary\n\nEdit freely."
     ))
-    cells.append(_user_code("display(summary.T) if not summary.empty else print('No summary data.')"))
+    cells.append(_user_code(
+        """\
+if not summary.empty:
+    display(summary.T)
+    # Quick bar chart of key scalar metrics
+    scalar_cols = [c for c in summary.columns
+                   if c not in ("track_id", "starting_zone") and
+                   summary[c].dtype in (float, int, "float64", "int64")][:6]
+    if scalar_cols:
+        fig, axes = plt.subplots(1, len(scalar_cols), figsize=(3*len(scalar_cols), 4))
+        if len(scalar_cols) == 1:
+            axes = [axes]
+        for ax, col in zip(axes, scalar_cols):
+            labels = [track_names[int(t)] if int(t) < len(track_names) else f"t{int(t)}"
+                      for t in summary["track_id"]]
+            ax.bar(labels, summary[col], alpha=0.8)
+            ax.set_title(col.replace("_", " "), fontsize=8)
+            ax.tick_params(axis="x", rotation=30, labelsize=7)
+        plt.suptitle("Session summary metrics", fontweight="bold")
+        plt.tight_layout(); plt.show()
+else:
+    print("No summary data. Run Step 5 (metrics) first.")
+"""
+    ))
 
     # ── Export (user) ─────────────────────────────────────────────────────────
     cells.append(_anchor_cell("export"))
@@ -415,6 +516,19 @@ if not interanimal.empty:
 print("Uncomment the lines above to save outputs.")
 """
     ))
+
+    # ── User block library ────────────────────────────────────────────────────
+    blocks = load_blocks_for_notebook("per_video")
+    if blocks:
+        cells.append(_anchor_cell("user_blocks"))
+        cells.append(_user_markdown(
+            "## Custom Blocks\n\n"
+            "Cells below are injected from your block library "
+            "(`~/.sleap_pipeline/blocks/`). "
+            "Edit freely — they are yours."
+        ))
+        for title, source in blocks:
+            cells.append(_user_code(f"# {title}\n{source}"))
 
     return cells
 
