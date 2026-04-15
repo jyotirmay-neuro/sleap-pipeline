@@ -402,23 +402,6 @@ CONFIG_METADATA: Dict[str, dict] = {
         "description": "Hex colour list for object overlays",
         "type": "list", "range": None,
     },
-    # -- custom_metrics --
-    "custom_metrics.perframe": {
-        "description": "User-defined per-frame metric formulas",
-        "type": "list", "range": None,
-    },
-    "custom_metrics.summary": {
-        "description": "User-defined summary metric formulas",
-        "type": "list", "range": None,
-    },
-    "custom_metrics.interanimal": {
-        "description": "User-defined inter-animal metric formulas",
-        "type": "list", "range": None,
-    },
-    "custom_metrics.plots": {
-        "description": "User-defined custom plot definitions",
-        "type": "list", "range": None,
-    },
     # -- visualization --
     "visualization.backend": {
         "description": "Visualization backend for track review",
@@ -663,7 +646,6 @@ _SECTION_DESC: Dict[str, str] = {
     "trajectory_similarity": "Trajectory comparison & trail overlap",
     "plot_style": "Plot DPI, fonts, colours, line widths",
     "colours": "Hex colour palettes for tracks/zones/objects",
-    "custom_metrics": "User-defined formulas & custom plots",
     "visualization": "Track review: jump detection, trails",
     "labelled_video": "Overlay video: trails, nodes, codec",
 }

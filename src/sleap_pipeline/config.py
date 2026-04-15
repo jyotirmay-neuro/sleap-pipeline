@@ -95,7 +95,7 @@ DEFAULTS: dict = {
     },
     # Step 7: Reconstruct
     "interpolation": {"max_interp_frames": 15},
-    # Step 8: Metrics
+    # Step 5: Metrics (metrics calculated in step05_stitch_merge)
     "metrics": {
         "freeze_vel_thresh": 1.0,
         "heading_dist_thresh": 20.0,
@@ -147,13 +147,7 @@ DEFAULTS: dict = {
             "#1f77b4", "#ff7f0e", "#2ca02c", "#bcbd22", "#7f7f7f",
         ],
     },
-    "custom_metrics": {
-        "perframe": [],
-        "summary": [],
-        "interanimal": [],
-        "plots": [],
-    },
-    # Step 9: Interactive Track Review & Correction
+    # Step 7: Interactive Track Review & Correction
     "visualization": {
         "backend": "napari",
         "outlier_jump_threshold_px": 200,

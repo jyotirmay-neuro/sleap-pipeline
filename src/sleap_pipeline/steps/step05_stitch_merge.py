@@ -220,7 +220,6 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
                      output_dir: Path, cfg: dict) -> None:
     """Compute all metric DataFrames and write CSVs. No static plots."""
     from sleap_pipeline.coord_transform import CoordTransform
-    from sleap_pipeline.custom_metrics import CustomMetricsEngine
     from sleap_pipeline.io_utils import save_csvs
     from sleap_pipeline.metrics import MetricsCalculator
 
@@ -248,16 +247,6 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
     mc = MetricsCalculator(analysis_config, cfg, node_names, transform)
     (perframe_df, rolling_df, cumulative_df, summary_df,
      interanimal_df, zone_trans_df) = mc.compute(full_tracks)
-
-    cm_cfg = cfg.get("custom_metrics", {})
-    cm_engine = CustomMetricsEngine(cm_cfg)
-    if cm_engine.has_definitions:
-        errors = cm_engine.validate_config()
-        for err in errors:
-            logging.error(f"Custom metrics config error: {err}")
-        perframe_df = cm_engine.compute_perframe(perframe_df)
-        summary_df = cm_engine.compute_summary(summary_df)
-        interanimal_df = cm_engine.compute_interanimal(interanimal_df)
 
     save_csvs(output_dir, perframe_df, rolling_df, cumulative_df,
               summary_df, interanimal_df, zone_trans_df)

@@ -26,7 +26,7 @@ _ICON = {
 
 
 class StatusSidebar(Static):
-    """Displays a styled table of all 11 pipeline steps with status icons."""
+    """Displays a styled table of all 7 pipeline steps with status icons."""
 
     run_counts: reactive[dict] = reactive(dict, always_update=True)
 
@@ -124,8 +124,8 @@ class HelpPanel(Static):
 [bold]help[/bold]                 Show this help
 [bold]quit[/bold]                 Exit the TUI
 
-[dim]Step 8 (Track Review) stays pending across sessions.[/dim]
-[dim]Run it as many times as needed; type 'done 8' when satisfied.[/dim]
+[dim]Step 7 (Visualization) stays pending across sessions.[/dim]
+[dim]Run it as many times as needed; type 'done 7' when satisfied.[/dim]
 [dim]Config is auto-snapshotted on edit. Snapshots are immutable.[/dim]
 [dim]Keyboard: F1=Help  F5=Refresh  Ctrl+C=Stop  Ctrl+Q=Quit[/dim]"""
 
