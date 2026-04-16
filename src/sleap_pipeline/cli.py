@@ -158,13 +158,17 @@ def main(argv=None) -> int:
         from rich.console import Console
         vid_dir = exp.get_video_dir(args.stitch_qc)
         if vid_dir is None:
-            print(f"Video '{args.stitch_qc}' not found in experiment.")
+            print(f"Video '{args.stitch_qc}' not found in experiment.", file=sys.stderr)
             return 1
         qc_path = vid_dir / "data" / QC_FILENAME
         if not qc_path.exists():
-            print(f"No stitch QC report found at {qc_path}. Run Step 5 first.")
+            print(f"No stitch QC report found at {qc_path}. Run Step 5 first.", file=sys.stderr)
             return 1
-        qc = StitchQCReport.load(qc_path)
+        try:
+            qc = StitchQCReport.load(qc_path)
+        except (json.JSONDecodeError, TypeError, OSError) as exc:
+            print(f"Error reading QC report: {exc}", file=sys.stderr)
+            return 1
         Console().print(qc.to_rich_table())
         return 0
 
