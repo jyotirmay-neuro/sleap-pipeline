@@ -46,7 +46,7 @@ SLEAP_STEP_NAME = "step04_sleap_inference"
 HEARTBEAT_INTERVAL = 10
 
 # Steps that require interactive napari GUI — skipped by dispatcher
-INTERACTIVE_STEPS = {"step01_roi_selection", "step07_visualization"}
+INTERACTIVE_STEPS = {"step01_roi_selection", "step07_correction"}
 
 
 @dataclass

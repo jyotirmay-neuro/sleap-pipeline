@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from sleap_pipeline.utils import FFMPEG_EXE, collect_ordered_files, count_video_frames
+from sleap_pipeline.utils import FFMPEG_EXE, collect_ordered_files, count_video_frames, probe_fps as _probe_fps
 
 
 # ── Phase 1: Merge ─────────────────────────────────────────────────────────
@@ -91,16 +91,8 @@ def _detect_and_check_fps(merged_path: Path, cfg: dict) -> float:
     Returns detected FPS (falls back to ``tracking.fps_fallback`` if
     the video reports an unusable value).
     """
-    import cv2
-    cap = cv2.VideoCapture(str(merged_path))
-    detected = cap.get(cv2.CAP_PROP_FPS)
-    cap.release()
     fallback = cfg.get("tracking", {}).get("fps_fallback", 30.0)
-    if not detected or detected <= 0:
-        logging.warning(
-            f"Step 2: could not read FPS from {merged_path.name}; "
-            f"using fallback {fallback} fps.")
-        detected = fallback
+    detected = _probe_fps(merged_path, fallback=fallback)
 
     exp_cfg = cfg.get("experiment", {})
     expected = exp_cfg.get("expected_fps")
@@ -169,12 +161,7 @@ def _run_timestamp_check(merged_path: Path,
             "  conda install tesseract -c conda-forge")
         return
 
-    import cv2
-    cap = cv2.VideoCapture(str(merged_path))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    cap.release()
-    if fps <= 0:
-        fps = cfg.get("tracking", {}).get("fps_fallback", 30.0)
+    fps = _probe_fps(merged_path, fallback=cfg.get("tracking", {}).get("fps_fallback", 30.0))
 
     chunk_frame_counts = [count_video_frames(p) for p in video_files]
 

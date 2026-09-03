@@ -97,6 +97,8 @@ def test_defaults_sleap_inference_required_keys():
     si = DEFAULTS["sleap_inference"]
     assert "batch_size" in si
     assert "device" in si
+    assert "models" in si
+    assert "tracker" in si
 
 
 # ── load_config ───────────────────────────────────────────────────────────────

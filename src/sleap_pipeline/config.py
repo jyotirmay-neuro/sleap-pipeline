@@ -58,32 +58,148 @@ DEFAULTS: dict = {
         "output_format": "MJPG",
     },
     # Step 4: SLEAP Inference
+    # ── model_type choices ────────────────────────────────────────────────
+    # top_down             2 models: [centroid, centered_instance]
+    #                      Full tracking + max_instances supported.
+    # multi_class_topdown  1-2 models: [mc_topdown] or [centroid, mc_topdown]
+    #                      Adds identity classification. max_instances ignored.
+    # bottom_up            1 model:  [multi_instance/PAF model]
+    #                      Full tracking + max_instances + PAF params.
+    # multi_class_bottomup 1 model:  [mc_bottomup model]
+    #                      Adds identity classification. max_instances + PAF ignored.
+    # single_instance      1 model:  [single_instance model]
+    #                      Tracking and max_instances ignored.
+    # movenet              1 string: ["movenet-thunder"] or ["movenet-lightning"]
+    #                      Google MoveNet from TF Hub (no disk path needed).
+    #                      Tracking and max_instances not supported.
+    #
+    # Parameter applicability:
+    #   param                  td   mc_td  bu   mc_bu  si   movenet
+    #   batch_size              ✓     ✓     ✓     ✓     ✓     ✓
+    #   peak_threshold          ✓     ✓     ✓     ✓     ✓     ✓
+    #   ensure_grayscale        ✓     ✓     ✓     ✓     ✓     ✓
+    #   device                  ✓     ✓     ✓     ✓     ✓     ✓
+    #   max_instances           ✓     ✗     ✓     ✗     ✗     ✗
+    #   tracker / tracking_*    ✓     ✓     ✓     ✓    opt    ✗
+    #   max_edge_length_ratio   ✗     ✗     ✓     ✗     ✗     ✗
+    #   dist_penalty_weight     ✗     ✗     ✓     ✗     ✗     ✗
     "sleap_inference": {
-        "centroid_model": None,
-        "instance_model": None,
+        "model_type": None,    # null = auto-infer from models list
+        "models": [],
         "batch_size": 4,
-        "device": "cuda:0",
-        "peak_threshold": 0.35,
+        "peak_threshold": 0.2,
         "max_instances": 8,
         "ensure_grayscale": True,
-        "tracking_window_size": 20,
-        "min_instance_peaks": 1,
-        "use_flow": True,
-        "candidates_method": "fixed_window",
-        "track_matching_method": "hungarian",
-        "features": "centroids",
-        "scoring_method": "euclidean_dist",
-        "scoring_reduction": "mean",
-        "of_window_size": 13,
+        "device": "auto",      # "auto" | "cpu" | "0" | "1" (GPU index) | "cuda:0" (legacy)
+        "tracker": "flow",     # "simple" | "flow" | "simplemaxtracks" | "flowmaxtracks" | None
+        "tracking_similarity": "instance",  # instance|centroid|iou|normalized_instance|object_keypoint
+        "tracking_match": "greedy",         # greedy | hungarian
+        "tracking_window": 5,
+        "tracking_robust": 1.0,
+        "min_new_track_points": 0,
+        "min_match_points": 0,
+        "target_instance_count": 0,
+        "pre_cull_to_target": 0,
+        "pre_cull_iou_threshold": 0.0,
+        "post_connect_single_breaks": 0,
+        "clean_instance_count": 0,
+        "clean_iou_threshold": 0.0,
+        "of_img_scale": 1.0,
+        "of_window_size": 21,
         "of_max_levels": 3,
-        "of_img_scale": 0.75,
-        "min_new_track_points": 1,
-        "min_match_points": 1,
-        "filter_overlapping": True,
-        "filter_overlapping_method": "iou",
-        "filter_overlapping_threshold": 0.75,
-        "filter_min_mean_node_score": 0.1,
-        "filter_min_instance_score": 0.1,
+        "max_edge_length_ratio": 0.25,  # bottom_up only
+        "dist_penalty_weight": 1.0,     # bottom_up only
+    },
+    # Step 4 backend: "sleap" (sleap-track) or "diplomat".
+    # Both write sleap_predictions/chunk_NNN.predictions.slp, so the rest of
+    # the pipeline is unaffected by the choice.
+    "tracking_backend": "diplomat",
+    # Step 4, DIPLOMAT backend. Only read when tracking_backend == "diplomat".
+    # DIPLOMAT loads SLEAP-NN checkpoints natively, so it reuses
+    # sleap_inference.models (each directory needs training_config.yaml +
+    # best.ckpt) unless models is set here.
+    "diplomat": {
+        "models": [],          # empty = reuse sleap_inference.models
+        "num_outputs": None,   # null = tracking.max_real_animals
+        "batch_size": None,    # null = sleap_inference.batch_size
+        "device": None,        # null = sleap_inference.device
+        "predictor": "SegmentedFramePassEngine",
+        # Frontend (detection) settings.
+        "peak_threshold": 0.1,
+        "peak_slack": 1.0,
+        "refinement_kernel_size": 5,
+        # Tracking settings, passed to the predictor verbatim. Stated
+        # explicitly so a DIPLOMAT release cannot silently change behaviour.
+        # These match DIPLOMAT 0.4.x defaults except include_skeleton — see
+        # workflow_scripts/DIPLOMAT_STEP2_ACTIONS.md for the measurements.
+        "predictor_settings": {
+            "threshold": 0.001,
+            # Dominant quality knob: 100 -> 500 took slot coverage
+            # 0.501 -> 0.762 and frames-with-all-animals 0.034 -> 0.488
+            # on a 9948-frame 6-animal session, while running faster.
+            "max_cells_per_frame": 500,
+            "sparsification_mode": "OFFSET_DOMINATION",
+            "sparse_upscale_spread": 0.1,
+            "relaxed_maximum_radius": 0,
+            "segment_size": 200,
+            "assignment_algorithm": "hungarian",
+            "outlier_threshold": 3.0,
+            # Must stay disk-backed: the .dipui that `diplomat interact` needs
+            # for manual correction is only written when it is.
+            "storage_mode": "hybrid",
+            "memory_cache_size": 100,
+            "thread_count": None,
+            "debug": False,
+            "export_frame_path": None,
+            "export_final_probs": True,
+            "export_all_info": False,
+            "full_passes": [
+                ["ClusterFrames", {
+                    "minimum_cluster_size": 0.1,
+                    "max_throwaway_count": 10,
+                    "clustering_mode": "COMPLETE",
+                    "cluster_with": "ALL",
+                }],
+                ["OptimizeStandardDeviation", {
+                    "bin_size": 2,
+                    "ignore_bins_below": 1,
+                    "std_multiplier": 3,
+                    "DEBUG": False,
+                }],
+                ["CreateSkeleton", {
+                    "linked_parts": None,
+                    "part_weights": None,
+                    "bin_size": 2,
+                    "bin_offset": 0,
+                    "max_amplitude": 1,
+                    "min_amplitude": 0.2,
+                    "std_multiplier": 1,
+                    "DEBUG": False,
+                }],
+            ],
+            "segmented_passes": [
+                ["MITViterbi", {
+                    "standard_deviation": "auto",
+                    "amplitude": 1,
+                    "lowest_value": 0,
+                    "obscured_probability": 1e-08,
+                    "enter_state_probability": 1e-12,
+                    "enter_state_exit_probability": 0.9999,
+                    "obscured_survival_max": 50,
+                    "gaussian_plateau": None,
+                    "square_distances": False,
+                    "lowest_skeleton_score": float("-inf"),
+                    "occluded_transition_probability": 0.5,
+                    # Deliberate deviation from DIPLOMAT's default of True.
+                    # CreateSkeleton learns skeletal distances over the whole
+                    # video; on long, sparse input those statistics degrade and
+                    # this term then suppresses correct candidates. Measured on
+                    # a 9948-frame video: 0.74 -> 4.14 bodies/frame with it off.
+                    "include_skeleton": False,
+                    "skeleton_weight": 0.1,
+                }],
+            ],
+        },
     },
     # Step 6: Stitch + Merge
     "chunk_matching": {"max_link_dist": 80.0},

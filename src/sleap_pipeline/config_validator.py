@@ -98,16 +98,6 @@ STEP_VALIDATIONS: Dict[int, List[ConfigRule]] = {
     ],
     4: [
         ConfigRule(
-            "sleap_inference.centroid_model",
-            _is_existing_path,
-            "sleap_inference.centroid_model must point to an existing "
-            "model file or directory"),
-        ConfigRule(
-            "sleap_inference.instance_model",
-            _is_existing_path,
-            "sleap_inference.instance_model must point to an existing "
-            "model file or directory"),
-        ConfigRule(
             "sleap_inference.batch_size",
             _is_positive_int,
             "sleap_inference.batch_size must be a positive integer"),
@@ -170,7 +160,7 @@ STEP_CONFIG_SECTIONS: Dict[int, List[str]] = {
     1:  [],
     2:  ["video_merge", "crop_merge", "timestamp_validation", "tracking"],
     3:  ["motion_detection"],
-    4:  ["sleap_inference"],
+    4:  ["sleap_inference", "diplomat"],
     5:  ["tracking", "chunk_matching", "stitching", "interpolation"],
     6:  [],
     7:  ["metrics", "trajectory_similarity", "plot_style", "colours", "arena"],
@@ -202,7 +192,93 @@ def validate_step_config(step_num: int, cfg: dict) -> List[str]:
         except Exception as exc:
             errors.append(
                 f"{rule.key} = {value!r} — validation error: {exc}")
+
+    # Step 4: validate model paths (cross-key check)
+    if step_num == 4:
+        errors.extend(_validate_step4_models(cfg))
+
     return errors
+
+
+_MOVENET_IDS = {"movenet-thunder", "movenet-lightning"}
+
+
+def _validate_step4_models(cfg: dict) -> List[str]:
+    """Check that at least one model source is configured and paths exist."""
+    backend = str(cfg.get("tracking_backend", "sleap")).strip().lower()
+    if backend not in ("sleap", "diplomat"):
+        return [f"tracking_backend must be 'sleap' or 'diplomat', got {backend!r}"]
+    if backend == "diplomat":
+        return _validate_step4_diplomat(cfg)
+
+    sc = cfg.get("sleap_inference", {})
+    models_list = [str(m) for m in (sc.get("models") or [])]
+
+    # Accept legacy centroid_model / instance_model as fallback
+    legacy = [sc.get("centroid_model"), sc.get("instance_model")]
+    legacy = [str(m) for m in legacy if m]
+
+    combined = models_list + legacy
+    if not combined:
+        return [
+            "sleap_inference.models is not set. Provide model paths:\n"
+            "  top_down:            models: [centroid_model, centered_instance_model]\n"
+            "  multi_class_topdown: models: [mc_topdown_model]  # or [centroid, mc_topdown]\n"
+            "  bottom_up:           models: [bottomup_model]\n"
+            "  multi_class_bottomup:models: [mc_bottomup_model]\n"
+            "  single_instance:     models: [single_instance_model]\n"
+            "  movenet:             models: [movenet-thunder]  # or movenet-lightning"
+        ]
+
+    errs = []
+    for m in combined:
+        # MoveNet uses string identifiers, not disk paths — skip existence check
+        if m.lower() in _MOVENET_IDS:
+            continue
+        if not _is_existing_path(m):
+            errs.append(f"sleap_inference model path does not exist: {m}")
+    return errs
+
+
+def _validate_step4_diplomat(cfg: dict) -> List[str]:
+    """Validate the DIPLOMAT backend's models and settings.
+
+    DIPLOMAT loads SLEAP-NN checkpoints directly rather than an exported model,
+    so each directory must hold the training artefacts.
+    """
+    dc = cfg.get("diplomat", {}) or {}
+    models = [str(m) for m in (dc.get("models")
+                               or cfg.get("sleap_inference", {}).get("models")
+                               or [])]
+    if not models:
+        return [
+            "No models configured for the DIPLOMAT backend. Set "
+            "sleap_inference.models (shared with the SLEAP backend) or "
+            "diplomat.models to your trained SLEAP-NN model directories:\n"
+            "  top_down: [<centroid_dir>, <centered_instance_dir>]"
+        ]
+
+    errs = []
+    for m in models:
+        path = Path(m)
+        if not path.is_dir():
+            errs.append(f"diplomat model directory does not exist: {m}")
+            continue
+        for required in ("training_config.yaml", "best.ckpt"):
+            if not (path / required).is_file():
+                errs.append(
+                    f"diplomat model directory {m} is missing {required}. "
+                    "DIPLOMAT loads SLEAP-NN checkpoints natively and needs the "
+                    "training output directory, not an exported model.")
+
+    settings = dc.get("predictor_settings") or {}
+    storage = str(settings.get("storage_mode", "hybrid")).lower()
+    if storage not in ("disk", "hybrid", "memory"):
+        errs.append(
+            f"diplomat.predictor_settings.storage_mode must be disk, hybrid or "
+            f"memory, got {storage!r}")
+
+    return errs
 
 
 def get_step_config_values(step_num: int, cfg: dict) -> Dict[str, object]:

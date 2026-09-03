@@ -240,9 +240,23 @@ def load_hdf5_tracks(h5_path: Path) -> Tuple[np.ndarray, dict]:
 
 
 def load_slp_to_array(slp_path: Path, node_names_ref=None,
-                      max_animals: int = 6
-                      ) -> Tuple[np.ndarray, List[str], sleap_io.Labels]:
+                      max_animals: int = 6,
+                      return_confidence: bool = False,
+                      ) -> Tuple:
     """Load a SLEAP ``.slp`` file and return a numpy array, node names, and Labels.
+
+    Parameters
+    ----------
+    slp_path : Path
+        Path to the ``.slp`` file.
+    node_names_ref : list of str, optional
+        Canonical node name ordering. When given, output is aligned to this list.
+    max_animals : int
+        Pad the track axis to this length with NaN.
+    return_confidence : bool
+        If True, return a 4-tuple that includes a per-keypoint confidence array
+        of shape (frames, animals, nodes). Values are NaN where keypoints are
+        absent or scores are unavailable.
 
     Returns
     -------
@@ -250,6 +264,8 @@ def load_slp_to_array(slp_path: Path, node_names_ref=None,
     node_names : list of str
     labels : sleap_io.Labels
         The original Labels object (preserves Instance metadata).
+    confidence : ndarray, shape (n_frames, max_animals, n_nodes) — only when
+        return_confidence=True.  NaN where keypoint score is unavailable.
     """
     labels = sleap_io.load_slp(str(slp_path))
     raw = labels.numpy()
@@ -269,6 +285,10 @@ def load_slp_to_array(slp_path: Path, node_names_ref=None,
         raise ValueError(f"{slp_path.name}: no frames.")
     if T == 0:
         raise ValueError(f"{slp_path.name}: no tracks.")
+
+    # Build node-name index for the canonical ordering (used in confidence extraction)
+    canonical_node_names = node_names  # will be updated if node_names_ref given
+
     if node_names_ref is not None and node_names_ref != node_names:
         tgt = len(node_names_ref)
         aligned = np.full((F, T, tgt, D), np.nan, dtype=raw.dtype)
@@ -276,12 +296,54 @@ def load_slp_to_array(slp_path: Path, node_names_ref=None,
             if nm in node_names_ref:
                 aligned[:, :, node_names_ref.index(nm), :] = raw[:, :, li, :]
         raw = aligned
+        canonical_node_names = node_names_ref
         node_names = node_names_ref
+
     if T < max_animals:
         pad = np.full((F, max_animals - T, raw.shape[2], D), np.nan,
                        dtype=raw.dtype)
         raw = np.concatenate([raw, pad], axis=1)
-    return raw, node_names, labels
+
+    if not return_confidence:
+        return raw, node_names, labels
+
+    # Build per-keypoint confidence array (F, max_animals, n_nodes)
+    n_nodes_out = raw.shape[2]
+    confidence = np.full((F, max_animals, n_nodes_out), np.nan, dtype=np.float32)
+
+    # Build a map from track object → column index
+    track_to_idx: dict = {}
+    for tidx, track in enumerate(labels.tracks):
+        track_to_idx[id(track)] = tidx
+
+    for lf in labels:
+        fi = lf.frame_idx
+        if fi >= F:
+            continue
+        for inst in lf:
+            # Determine track index
+            if hasattr(inst, "track") and inst.track is not None:
+                tid = track_to_idx.get(id(inst.track), None)
+            else:
+                tid = None
+            if tid is None or tid >= max_animals:
+                continue
+            # Extract per-point scores
+            for ni, node_obj in enumerate(labels.skeletons[0].nodes):
+                node_name = node_obj.name if hasattr(node_obj, "name") else str(node_obj)
+                if node_name not in canonical_node_names:
+                    continue
+                nidx = canonical_node_names.index(node_name)
+                if nidx >= n_nodes_out:
+                    continue
+                try:
+                    pt = inst[node_obj]
+                    if pt is not None and hasattr(pt, "score") and pt.score is not None:
+                        confidence[fi, tid, nidx] = float(pt.score)
+                except Exception:
+                    pass
+
+    return raw, node_names, labels, confidence
 
 
 def export_sleap_slp(output_dir: Path, tracks: np.ndarray,
@@ -342,7 +404,16 @@ def _make_instance_builder(skeleton, skel_nodes, slp_tracks):
     tr_kw = next((p for p in pi_params if p in ("track",)), "track")
 
     def _make_points_3col(fd: np.ndarray) -> np.ndarray:
-        pts = np.zeros((len(fd), 3), dtype=np.float32)
+        """(n, 3) array of x, y, visibility.
+
+        Missing coordinates stay NaN rather than being zeroed. The visibility
+        column alone is not enough: some sleap-io versions drop the flag on
+        save, and ``Labels.numpy()`` then reports the stored coordinate — so a
+        zeroed missing node reads back as a real detection at the frame origin.
+        NaN survives that round trip and is what every consumer already treats
+        as "not present".
+        """
+        pts = np.full((len(fd), 3), np.nan, dtype=np.float32)
         valid = ~np.isnan(fd[:, 0])
         pts[valid, 0] = fd[valid, 0].astype(np.float32)
         pts[valid, 1] = fd[valid, 1].astype(np.float32)
@@ -495,3 +566,60 @@ def _make_instance_builder(skeleton, skel_nodes, slp_tracks):
     raise RuntimeError(
         "Cannot construct sleap_io.PredictedInstance with any known API.\n"
         f"PredictedInstance constructor params: {pi_params}")
+
+
+# ── DIPLOMAT CSV ──────────────────────────────────────────────────────────────
+
+def load_diplomat_csv(
+    csv_path: Path,
+    likelihood_threshold: float = 0.1,
+) -> Tuple[np.ndarray, List[str], List[str]]:
+    """Load a DIPLOMAT tracking CSV into a tracks array.
+
+    DIPLOMAT writes a three-level column header of
+    ``(body, body_part, x|y|likelihood)``, one row per frame, and names its
+    bodies ``Body1..BodyN``.
+
+    Its own writer calls ``to_csv(index=False)``, but files produced by other
+    tools may carry a frame-index column. Reading an index-less file with
+    ``index_col=0`` silently eats the first data column and shifts every
+    remaining one; reading an indexed file without it invents an extra track
+    and body part out of the index header. Tell them apart by the bottom level
+    of the first column: real data columns end in x, y or likelihood.
+
+    Parameters
+    ----------
+    csv_path : Path
+    likelihood_threshold : float
+        Points at or below this likelihood become NaN.
+
+    Returns
+    -------
+    tracks : ndarray, shape (n_frames, n_tracks, n_nodes, 2), NaN where missing
+    node_names : list of str
+    track_names : list of str
+    """
+    df = pd.read_csv(csv_path, header=[0, 1, 2])
+    if str(df.columns[0][2]).strip().lower() not in ("x", "y", "likelihood"):
+        df = pd.read_csv(csv_path, header=[0, 1, 2], index_col=0)
+
+    track_names = list(dict.fromkeys(c[0] for c in df.columns))
+    node_names = list(dict.fromkeys(c[1] for c in df.columns))
+
+    tracks = np.full(
+        (len(df), len(track_names), len(node_names), 2), np.nan, dtype=np.float32)
+
+    for ti, track in enumerate(track_names):
+        for ni, node in enumerate(node_names):
+            if (track, node, "x") not in df.columns:
+                continue
+            tracks[:, ti, ni, 0] = df[(track, node, "x")].values
+            tracks[:, ti, ni, 1] = df[(track, node, "y")].values
+            if (track, node, "likelihood") in df.columns:
+                weak = df[(track, node, "likelihood")].values <= likelihood_threshold
+                tracks[weak, ti, ni, :] = np.nan
+
+    logging.info(
+        f"Loaded DIPLOMAT CSV {csv_path.name}: {tracks.shape[0]} frames, "
+        f"{len(track_names)} tracks, nodes={node_names}")
+    return tracks, node_names, track_names

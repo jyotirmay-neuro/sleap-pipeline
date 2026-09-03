@@ -1,9 +1,14 @@
 """Step 1: Interactive ROI selection via napari.
 
 Opens the first frame of the first video chunk and lets the user draw:
-  - Zone polygons (arena regions)
-  - Object ellipses (objects of interest)
-  - A single crop-region rectangle
+  - crop_region  [green rectangle]  — arena bounding box (single shape)
+  - ocr_region   [yellow rectangle] — timestamp location (single shape)
+  - zone_<name>  [blue polygon]     — one layer per canonical zone name
+  - object_<name>[red polygon]      — one layer per canonical object name
+
+Each zone/object gets its own named layer so no terminal prompts are needed.
+Extra zones or objects can be added by creating new layers in napari named
+``zone_X`` or ``object_X``.  Any layer not matching these prefixes is ignored.
 
 Saves results to ``analysis_config.json`` in the output directory.
 """
@@ -15,6 +20,7 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
+from sleap_pipeline.utils import probe_fps as _probe_fps
 
 
 def run(video_path: Path, output_dir: Path, vid_id: str = "",
@@ -36,10 +42,10 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
     canonical : dict, optional
         Experiment-level canonical lists.  Expected keys:
         ``"zones"`` and ``"objects"`` — each a list of allowed name strings.
-        When provided, zone/object naming is constrained to these lists.
+        When provided, one layer per name is pre-created in the viewer.
     pipeline_cfg : dict, optional
         Full pipeline config.  Used to determine whether timestamp OCR is
-        enabled so the GUI can show the appropriate instructions.
+        enabled so the GUI shows the appropriate warning.
 
     Returns
     -------
@@ -57,59 +63,56 @@ def run(video_path: Path, output_dir: Path, vid_id: str = "",
     fps, frame = _read_first_frame(video_path)
     img_h, img_w = frame.shape[:2]
 
-    canonical_zones = (canonical or {}).get("zones", [])
+    canonical_zones   = (canonical or {}).get("zones", [])
     canonical_objects = (canonical or {}).get("objects", [])
     ocr_enabled = (pipeline_cfg or {}).get(
         "timestamp_validation", {}).get("enabled", True)
 
-    viewer = napari.Viewer(title=f"Mark ROIs: {vid_id or video_path.stem}")
+    viewer = napari.Viewer(title=(
+        f"Mark ROIs: {vid_id or video_path.stem}  |  "
+        "GREEN=crop  YELLOW=ocr  BLUE=zones  RED=objects  —  close when done"
+    ))
     viewer.add_image(frame, name="video_frame")
 
-    zones_layer = viewer.add_shapes(
-        name="Zones", shape_type="polygon",
-        edge_color="blue", face_color=[0, 0, 1, 0.1])
-    objects_layer = viewer.add_shapes(
-        name="Objects", shape_type="ellipse",
-        edge_color="red", face_color=[1, 0, 0, 0.1])
-    crop_layer = viewer.add_shapes(
-        name="Crop Region", shape_type="rectangle",
-        edge_color="green", face_color=[0, 1, 0, 0.05],
-        edge_width=3)
-    ocr_layer = viewer.add_shapes(
-        name="OCR Region", shape_type="rectangle",
-        edge_color="yellow", face_color=[1, 1, 0, 0.05],
-        edge_width=2)
+    # ── Fixed utility layers ─────────────────────────────────────────────────
+    viewer.add_shapes(
+        [], name="crop_region", ndim=2,
+        edge_color="green", face_color=[0, 1, 0, 0.06], edge_width=3,
+    )
+    viewer.add_shapes(
+        [], name="ocr_region", ndim=2,
+        edge_color="yellow", face_color=[1, 1, 0, 0.06], edge_width=2,
+    )
 
-    print(f"\n>>> ACTION REQUIRED: {vid_id or video_path.stem} <<<")
-    if canonical_zones:
-        print(f"  Canonical zones: {canonical_zones}")
-    if canonical_objects:
-        print(f"  Canonical objects: {canonical_objects}")
-    print("1. In 'Zones' layer, draw polygons for arena zones.")
-    print("2. In 'Objects' layer, draw ellipses for objects of interest.")
-    print("3. In 'Crop Region' layer, draw ONE rectangle for the crop area.")
-    if ocr_enabled:
-        print("4. In 'OCR Region' layer, draw ONE rectangle around the "
-              "timestamp text (required — timestamp OCR is enabled).")
-        print("5. Close napari when done.\n")
-    else:
-        print("4. 'OCR Region' layer is optional (timestamp OCR is disabled).")
-        print("5. Close napari when done.\n")
+    # ── One layer per zone name ──────────────────────────────────────────────
+    zone_names = canonical_zones or ["zone_1"]
+    for zname in zone_names:
+        layer_name = zname if zname.startswith("zone_") else f"zone_{zname}"
+        viewer.add_shapes(
+            [], name=layer_name, ndim=2,
+            edge_color="#4488ff", face_color=[0.27, 0.53, 1, 0.15], edge_width=2,
+        )
+
+    # ── One layer per object name ────────────────────────────────────────────
+    obj_names = canonical_objects or ["object_1"]
+    for oname in obj_names:
+        layer_name = oname if oname.startswith("object_") else f"object_{oname}"
+        viewer.add_shapes(
+            [], name=layer_name, ndim=2,
+            edge_color="#ff4444", face_color=[1, 0.27, 0.27, 0.15], edge_width=2,
+        )
+
+    _print_guide(vid_id or video_path.stem, zone_names, obj_names, ocr_enabled)
 
     napari.run()
 
-    if ocr_enabled and len(ocr_layer.data) == 0:
-        raise RuntimeError(
+    if ocr_enabled and len(viewer.layers["ocr_region"].data) < 1:
+        logging.warning(
             "Timestamp OCR is enabled but no OCR region was drawn.\n"
-            "  Re-run Step 1 and draw a rectangle in the 'OCR Region' layer\n"
-            "  around the timestamp text area, OR disable OCR in the config:\n"
-            "    timestamp_validation:\n"
-            "      enabled: false")
+            "  Re-run Step 1 and draw a rectangle in the 'ocr_region' layer,\n"
+            "  OR disable OCR in the config: timestamp_validation.enabled: false")
 
-    _save_config(cfg_path, zones_layer.data, objects_layer.data,
-                 crop_layer.data, ocr_layer.data, fps, img_w, img_h,
-                 canonical_zones=canonical_zones,
-                 canonical_objects=canonical_objects)
+    _save_config(cfg_path, viewer, fps, img_w, img_h)
     return cfg_path
 
 
@@ -122,10 +125,8 @@ def load_config(config_path: Path) -> dict:
 # ── Internal helpers ────────────────────────────────────────────────────────
 
 def _read_first_frame(video_path: Path):
+    fps = _probe_fps(video_path, fallback=30.0)
     cap = cv2.VideoCapture(str(video_path))
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if not fps or np.isnan(fps) or fps <= 0:
-        fps = 30.0
     ret, frame = cap.read()
     cap.release()
     if not ret:
@@ -133,53 +134,37 @@ def _read_first_frame(video_path: Path):
     return fps, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
 
-def _prompt_name(label: str, canonical: List[str]) -> str:
-    """Prompt user for a name, enforcing canonical list when provided."""
-    if not canonical:
-        return input(f"  Name for {label}: ").strip()
-
-    print(f"  Name for {label}:")
-    for idx, opt in enumerate(canonical, 1):
-        print(f"    {idx}. {opt}")
-    print("    0. Enter custom name")
-    while True:
-        raw = input(f"  Choice [0-{len(canonical)}]: ").strip()
-        if raw.isdigit():
-            choice = int(raw)
-            if choice == 0:
-                custom = input("  Custom name: ").strip()
-                if custom:
-                    logging.warning(
-                        f"'{custom}' not in canonical list {canonical}. "
-                        "Added as-is; consider adding to experiment.yaml.")
-                    return custom
-            elif 1 <= choice <= len(canonical):
-                return canonical[choice - 1]
-        print(f"  Invalid — enter 0..{len(canonical)}.")
+def _print_guide(vid_id: str, zone_names: list, obj_names: list,
+                 ocr_enabled: bool) -> None:
+    print(f"\n{'─'*60}")
+    print(f"NAPARI ROI marking — {vid_id}")
+    print(f"{'─'*60}")
+    print("  crop_region  [green rectangle]  → draw ONE rectangle around the arena")
+    if ocr_enabled:
+        print("  ocr_region   [yellow rectangle] → draw ONE rectangle over the timestamp")
+    else:
+        print("  ocr_region   [yellow rectangle] → optional (OCR disabled in config)")
+    if zone_names:
+        print(f"  zone layers  [blue polygons]    → {zone_names}")
+    if obj_names:
+        print(f"  object layers[red polygons]     → {obj_names}")
+    print()
+    print("  To add more zones/objects: click ⊕ in the Layers panel,")
+    print("  name the new layer  zone_X  or  object_X,  then draw.")
+    print()
+    print("  Close the napari window when done.")
+    print(f"{'─'*60}\n")
 
 
-def _save_config(cfg_path, zone_data, obj_data, crop_data, ocr_data, fps,
-                 img_w, img_h, canonical_zones: List[str] = None,
-                 canonical_objects: List[str] = None):
-    canonical_zones = canonical_zones or []
-    canonical_objects = canonical_objects or []
-
-    print("\n--- Naming ROIs ---")
-    zones = []
-    for i, z in enumerate(zone_data):
-        name = _prompt_name(f"Zone {i + 1}", canonical_zones)
-        zones.append({"name": name, "coordinates": z.tolist()})
-
-    objects = []
-    for i, o in enumerate(obj_data):
-        name = _prompt_name(f"Object {i + 1}", canonical_objects)
-        objects.append({"name": name, "coordinates": o.tolist()})
-
+def _save_config(cfg_path: Path, viewer, fps: float,
+                 img_w: int, img_h: int) -> None:
+    # ── Crop region ──────────────────────────────────────────────────────────
     crop_region = None
-    if len(crop_data) >= 1:
+    crop_data = viewer.layers["crop_region"].data
+    if len(crop_data) > 0:
         if len(crop_data) > 1:
-            logging.warning("Multiple crop rectangles drawn; using the first one.")
-        rect = crop_data[0]  # shape (4, 2) — four corners in (row, col) order
+            logging.warning("Multiple crop rectangles drawn — using the first one.")
+        rect = crop_data[0]
         rows, cols = rect[:, 0], rect[:, 1]
         crop_region = {
             "x0": max(0, int(np.min(cols))),
@@ -188,11 +173,13 @@ def _save_config(cfg_path, zone_data, obj_data, crop_data, ocr_data, fps,
             "y1": min(img_h, int(np.max(rows))),
         }
 
+    # ── OCR region ───────────────────────────────────────────────────────────
     ocr_region = None
-    if len(ocr_data) >= 1:
+    ocr_data = viewer.layers["ocr_region"].data
+    if len(ocr_data) > 0:
         if len(ocr_data) > 1:
-            logging.warning("Multiple OCR rectangles drawn; using the first one.")
-        rect = ocr_data[0]  # shape (4, 2) — four corners in (row, col) order
+            logging.warning("Multiple OCR rectangles drawn — using the first one.")
+        rect = ocr_data[0]
         rows, cols = rect[:, 0], rect[:, 1]
         ocr_region = {
             "x0": max(0, int(np.min(cols))),
@@ -200,6 +187,30 @@ def _save_config(cfg_path, zone_data, obj_data, crop_data, ocr_data, fps,
             "x1": min(img_w, int(np.max(cols))),
             "y1": min(img_h, int(np.max(rows))),
         }
+
+    # ── Zones — one polygon per zone_* layer ─────────────────────────────────
+    zones = []
+    for layer in viewer.layers:
+        if not layer.name.startswith("zone_") or len(layer.data) == 0:
+            continue
+        name = layer.name[5:]  # strip "zone_" prefix
+        zones.append({
+            "name": name,
+            "coordinates": layer.data[0].tolist(),
+        })
+        logging.info(f"Zone '{name}': {len(layer.data[0])} vertices")
+
+    # ── Objects — one polygon per object_* layer ──────────────────────────────
+    objects = []
+    for layer in viewer.layers:
+        if not layer.name.startswith("object_") or len(layer.data) == 0:
+            continue
+        name = layer.name[7:]  # strip "object_" prefix
+        objects.append({
+            "name": name,
+            "coordinates": layer.data[0].tolist(),
+        })
+        logging.info(f"Object '{name}': {len(layer.data[0])} vertices")
 
     cfg = {
         "fps": fps,
@@ -213,5 +224,5 @@ def _save_config(cfg_path, zone_data, obj_data, crop_data, ocr_data, fps,
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     with open(cfg_path, "w") as fh:
         json.dump(cfg, fh, indent=4)
-    logging.info(f"ROI config saved -> {cfg_path.name}")
-    print(f"Config saved -> {cfg_path}\n")
+    logging.info(f"ROI config saved → {cfg_path.name}")
+    print(f"\nConfig saved → {cfg_path}\n")

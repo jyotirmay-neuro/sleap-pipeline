@@ -49,5 +49,6 @@ skills-lock.json
 docs/
 artifacts/
 
-# Standalone workflow scripts (no install needed, scientific reference)
-workflow_scripts/
+# Workflow scripts ARE tracked — the DIPLOMAT pipeline lives there.
+workflow_scripts/archive/
+workflow_scripts/**/__pycache__/

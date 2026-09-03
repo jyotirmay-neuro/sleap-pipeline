@@ -38,14 +38,25 @@ dependencies = [
     "magicgui",
     "matplotlib",
 
-    # Qt backend (explicit pin to avoid Qt5/Qt6 conflicts)
-    "PyQt5",
+    # Qt backend is NOT listed here on purpose. napari talks to Qt through
+    # qtpy but does not install a binding itself (verified with napari 0.9),
+    # and pinning one here conflicts with whatever sleap-nn pulls in. Step 1's
+    # napari GUI therefore needs a binding installed alongside — use the
+    # optional "gui" extra, or conda's qt packages.
 
     # Config & CLI
     "pyyaml",
     "tqdm",
     "rich>=13.0",
     "textual>=3.0",
+
+    # Required by the vendored DIPLOMAT tracker (src/diplomat). Its own
+    # remaining dependencies — matplotlib, pandas, numpy, tqdm, pyyaml, opencv
+    # — are already listed above. DIPLOMAT upstream asks for `opencv-python`
+    # rather than the headless build; we keep headless, since nothing in this
+    # pipeline uses cv2's GUI (napari and wxPython provide the interfaces).
+    "numba",
+    "typing_extensions>=3.8",
 
     # Notebook generation
     "nbformat",
@@ -63,16 +74,36 @@ dependencies = [
 [project.optional-dependencies]
 # Cython-accelerated motion detection (~3-5x speedup)
 fast = ["cython", "numpy"]
-# SLEAP neural network inference (GPU) for Step 4
-sleap = ["sleap-nn"]
+# SLEAP neural network inference (GPU) for Step 4.
+# Also what the vendored DIPLOMAT's `sleap` frontend needs: it loads SLEAP-NN
+# PyTorch checkpoints natively. Do NOT add tensorflow here — importing it
+# before torchvision segfaults the interpreter, and DIPLOMAT loads all
+# installed frontends at startup in a non-deterministic order.
+sleap = ["sleap-nn", "sleap-io", "torch", "torchvision"]
+# DIPLOMAT's interactive correction UI (`diplomat interact` / `tweak`), used by
+# Step 7. wxPython often has no usable wheel on Linux; prefer conda-forge:
+#   conda install -c conda-forge wxpython
+diplomat-ui = ["wxpython"]
+# Qt binding for Step 1's napari ROI GUI. Separate from the core deps because
+# napari does not install one and the right choice depends on what else is in
+# the environment.
+gui = ["PyQt5"]
 # Development
 dev = ["pytest", "pytest-cov", "cython"]
+# Optional analysis extensions (Phase B)
+analysis = [
+    "movement>=0.5",
+    "statsmodels>=0.14",
+]
 
 [project.scripts]
 sleap-pipeline = "sleap_pipeline.cli:main"
+# Vendored DIPLOMAT keeps its own CLI (`diplomat track`, `diplomat interact`, …).
+diplomat = "diplomat._cli_runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 "sleap_pipeline.argos" = ["LICENSE", "*.pyx"]
+"diplomat" = ["LICENSE"]

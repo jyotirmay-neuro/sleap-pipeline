@@ -140,6 +140,73 @@ def main(argv=None) -> int:
     if args.aggregate:
         return _cmd_aggregate(exp)
 
+    if args.export_stats:
+        from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
+        analyzer = ExperimentAnalyzer(exp)
+        pairs = [tuple(p) for p in args.compare_pairs] if args.compare_pairs else None
+        try:
+            json_p, csv_p = analyzer.export_stats_report(pairs=pairs)
+            print(f"Stats report: {json_p}")
+            print(f"             {csv_p}")
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.compare_pairs and not getattr(args, "export_stats", False):
+        from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
+        from rich.table import Table
+        from rich.console import Console
+        analyzer = ExperimentAnalyzer(exp)
+        pairs = [tuple(p) for p in args.compare_pairs]
+        try:
+            result = analyzer.run_comparisons(pairs=pairs)
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        console = Console()
+        for pk, metrics in result.significance.items():
+            table = Table(title=f"Comparison: {pk} ({result.test})")
+            table.add_column("Metric")
+            table.add_column("p (corrected)")
+            table.add_column("Effect size")
+            table.add_column("Sig")
+            for m, sig in metrics.items():
+                p_val = result.corrected_p[pk].get(m, float("nan"))
+                es = result.effect_sizes[pk].get(m, float("nan"))
+                table.add_row(m, f"{p_val:.4f}", f"{es:.3f}", sig)
+            console.print(table)
+        return 0
+
+    if args.aggregate_assay:
+        from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
+        import importlib
+        analyzer = ExperimentAnalyzer(exp)
+        assay_map = {
+            "oft": ("sleap_pipeline.reference.open_field_test", "compute_oft"),
+            "epm": ("sleap_pipeline.reference.elevated_plus_maze", "compute_epm"),
+            "social": ("sleap_pipeline.reference.social_proximity_bouts", "compute_social_proximity"),
+            "locomotion": ("sleap_pipeline.reference.locomotion_advanced", "compute_locomotion"),
+        }
+        name = args.aggregate_assay.lower()
+        if name not in assay_map:
+            print(f"Unknown assay '{name}'. Available: {list(assay_map.keys())}")
+            return 1
+        mod_name, fn_name = assay_map[name]
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as exc:
+            print(f"Error importing assay module: {exc}", file=sys.stderr)
+            return 1
+        fn = getattr(mod, fn_name)
+        result = analyzer.run_assay_aggregate(fn, assay_name=name)
+        print(f"\nAssay: {result.assay_name}")
+        for cond, summary in result.condition_summary.items():
+            print(f"  {cond}:")
+            for k, v in summary.items():
+                print(f"    {k}: {v:.4f}" if isinstance(v, float) else f"    {k}: {v}")
+        return 0
+
     if args.open_notebook:
         return _cmd_open_notebook(exp, args.open_notebook)
 
@@ -498,7 +565,8 @@ def _run_single_video_headless(exp, vid_id: str, args,
     return _run_pipeline(
         state, cfg, config_mgr,
         source_dir.parent, source_dir, vid_dir, dirs,
-        fstep, tstep, args.force)
+        fstep, tstep, args.force,
+        canonical=exp.canonical)
 
 
 def _launch_exp_menu(exp, args) -> int:
@@ -584,7 +652,7 @@ def _launch_tui(main_dir, video_folder, video_folder_name,
 
 
 def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
-                  dirs, from_step, to_step, force) -> int:
+                  dirs, from_step, to_step, force, canonical=None) -> int:
     """Execute pipeline steps in sequence (direct / headless mode)."""
     from sleap_pipeline.terminal_ui import (
         step_start_panel, step_complete_panel, step_skip_panel,
@@ -593,7 +661,7 @@ def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
 
     ctx = _PipelineContext(
         cfg=cfg, main_dir=main_dir, video_folder=video_folder,
-        output_dir=output_dir, dirs=dirs)
+        output_dir=output_dir, dirs=dirs, canonical=canonical)
 
     run_mgr = RunManager(output_dir)
 
@@ -699,12 +767,14 @@ def run_step(ctx: "_PipelineContext", state: PipelineState,
 class _PipelineContext:
     """Mutable bag of state passed between steps."""
 
-    def __init__(self, cfg, main_dir, video_folder, output_dir, dirs):
+    def __init__(self, cfg, main_dir, video_folder, output_dir, dirs,
+                 canonical=None):
         self.cfg = cfg
         self.main_dir = main_dir
         self.video_folder = video_folder
         self.output_dir = output_dir
         self.dirs = dirs
+        self.canonical = canonical or {}
         # Populated by steps
         self.analysis_config = None
         self.merged_video = None
@@ -822,6 +892,7 @@ def _step01(ctx: _PipelineContext, state: PipelineState, **kw):
     cfg_path = step01_roi_selection.run(
         first_vid, ctx.output_dir,
         vid_id=ctx.video_folder.name,
+        canonical=ctx.canonical,
         pipeline_cfg=ctx.cfg)
     ctx._load_analysis_config()
     return [str(cfg_path)]
@@ -885,33 +956,28 @@ def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
 
 
 def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
-    """Interactive napari track review/correction."""
-    from sleap_pipeline.steps import step07_visualization
-    ctx._load_shortened_tracks()
-    ctx._find_chunk_videos()
-    if ctx.shortened_tracks is None:
-        raise RuntimeError("No shortened tracks found. Run Step 5 first.")
-    vid = ctx.chunk_videos[0] if ctx.chunk_videos else None
-    if vid is None:
-        raise RuntimeError("No video found for visualization.")
-    fps = ctx.fps or ctx.cfg["tracking"]["fps_fallback"]
-    slp_path = ctx.output_dir / "data" / "stitched_shortened_tracks.slp"
+    """Interactive track correction in DIPLOMAT's editor.
 
-    corrected, changes_made, corrected_frames = step07_visualization.run(
-        slp_path=slp_path,
-        video_path=vid,
+    Opens the tracking run's .dipui state, so corrections can be re-tracked
+    rather than hand-fixed frame by frame. Requires Step 4 to have run with
+    the DIPLOMAT backend.
+    """
+    from sleap_pipeline.steps import step07_correction
+
+    changes_made, updated = step07_correction.run(
         output_dir=ctx.output_dir,
         cfg=ctx.cfg,
-        node_names=ctx.node_names,
-        tracks=ctx.shortened_tracks,
-        fps=fps)
-    ctx.shortened_tracks = corrected
+    )
 
     if changes_made:
+        # Corrected poses were written back to the chunk predictions, so
+        # everything derived from them is stale.
+        ctx.shortened_tracks = None
         ctx.full_tracks = None
         _prompt_regenerate_post_edit(ctx, state)
 
-    return ["interactive correction"]
+    return [f"corrected {len(updated)} chunk(s)" if changes_made
+            else "no changes"]
 
 
 def _prompt_regenerate_post_edit(ctx: _PipelineContext, state: PipelineState):
@@ -1104,6 +1170,22 @@ Utility:
                    help="Rebuild aggregate CSVs and experiment notebook")
     p.add_argument("--open-notebook", metavar="TARGET",
                    help="Open notebook: vid01 or 'experiment'")
+
+    # Aggregate analysis
+    grp_agg = p.add_argument_group("aggregate analysis")
+    grp_agg.add_argument(
+        "--compare", nargs=2, metavar=("COND_A", "COND_B"), action="append",
+        dest="compare_pairs",
+        help="Compare two conditions (can be repeated). Requires --aggregate run first.",
+    )
+    grp_agg.add_argument(
+        "--export-stats", action="store_true",
+        help="Export stats_report.json and stats_report.csv to aggregate/.",
+    )
+    grp_agg.add_argument(
+        "--aggregate-assay", metavar="ASSAY_NAME",
+        help="Run a named reference assay across all videos and print condition summary.",
+    )
     p.add_argument("--list-videos", action="store_true",
                    help="Show video status table")
 
@@ -1381,6 +1463,22 @@ def _check_deps() -> int:
             deps_row_fail(table, name, extra_info or "")
             return False
 
+    def _version_of(module_name: str, dist_name: str = None):
+        """Import a package and report its version.
+
+        Not every package exposes ``__version__`` any more — rich 15 dropped
+        it — so fall back to installed-distribution metadata rather than
+        reporting a present package as missing.
+        """
+        import importlib
+        import importlib.metadata as md
+
+        mod = importlib.import_module(module_name)
+        version = getattr(mod, "__version__", None)
+        if version:
+            return version
+        return md.version(dist_name or module_name)
+
     # Core Python packages
     _check("numpy", lambda: __import__("numpy").__version__)
     _check("scipy", lambda: __import__("scipy").__version__)
@@ -1389,8 +1487,8 @@ def _check_deps() -> int:
     _check("h5py", lambda: __import__("h5py").__version__)
     _check("shapely", lambda: __import__("shapely").__version__)
     _check("matplotlib", lambda: __import__("matplotlib").__version__)
-    _check("rich", lambda: __import__("rich").__version__)
-    _check("textual", lambda: __import__("textual").__version__)
+    _check("rich", lambda: _version_of("rich"))
+    _check("textual", lambda: _version_of("textual"))
 
     # SLEAP I/O
     _check("sleap-io", lambda: __import__("sleap_io").__version__)
@@ -1435,19 +1533,39 @@ def _check_deps() -> int:
         deps_row_fail(table, "Tesseract-OCR engine",
                       "conda install tesseract -c conda-forge")
 
-    # External tools
+    # External tools.
+    # Probe the same binary the pipeline uses: utils prefers the one bundled
+    # with imageio-ffmpeg and only falls back to PATH, so checking bare
+    # "ffmpeg" alone reports a working install as missing.
     try:
         import subprocess
+        from sleap_pipeline.utils import FFMPEG_EXE
         result = subprocess.run(
-            ["ffmpeg", "-version"],
-            capture_output=True, text=True, timeout=5)
+            [FFMPEG_EXE, "-version"],
+            capture_output=True, text=True, timeout=10)
         if result.returncode == 0:
             ver_line = result.stdout.split("\n")[0] if result.stdout else "OK"
-            deps_row_ok(table, "FFmpeg", ver_line.strip())
+            bundled = FFMPEG_EXE != "ffmpeg"
+            deps_row_ok(
+                table, "FFmpeg",
+                ver_line.strip() + ("  (imageio-ffmpeg)" if bundled else ""))
         else:
             deps_row_fail(table, "FFmpeg", "ffmpeg.org/download.html")
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         deps_row_fail(table, "FFmpeg", "ffmpeg.org/download.html")
+
+    # Tracking backend
+    try:
+        import diplomat
+        from pathlib import Path as _Path
+        vendored = (_Path(diplomat.__file__).parent.parent
+                    == _Path(__file__).parent.parent)
+        deps_row_ok(
+            table, "DIPLOMAT",
+            f"{diplomat.__version__}" + ("  (vendored)" if vendored else
+                                         "  (external install!)"))
+    except Exception:
+        deps_row_fail(table, "DIPLOMAT", 'pip install -e ".[sleap]"')
 
     deps_table_print(table)
     return 0

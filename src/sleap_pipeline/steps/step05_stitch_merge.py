@@ -247,9 +247,20 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
         f"({full_tracks.shape[0]} frames, {full_tracks.shape[1]} tracks, "
         f"fps={fps})")
 
+    # Optional: build movement Dataset for filtered kinematics (Phase B)
+    movement_ds = None
+    try:
+        from sleap_pipeline.movement_bridge import (
+            MOVEMENT_AVAILABLE, apply_movement_filtering, tracks_to_movement_ds)
+        if MOVEMENT_AVAILABLE:
+            ds = tracks_to_movement_ds(full_tracks, node_names, fps=fps)
+            movement_ds = apply_movement_filtering(ds, cfg)
+    except Exception as _exc:
+        logging.debug(f"movement bridge skipped: {_exc}")
+
     mc = MetricsCalculator(analysis_config, cfg, node_names, transform)
     (perframe_df, rolling_df, cumulative_df, summary_df,
-     interanimal_df, zone_trans_df) = mc.compute(full_tracks)
+     interanimal_df, zone_trans_df) = mc.compute(full_tracks, movement_ds=movement_ds)
 
     save_csvs(output_dir, perframe_df, rolling_df, cumulative_df,
               summary_df, interanimal_df, zone_trans_df)

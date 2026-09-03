@@ -70,27 +70,39 @@ def test_step3_zero_chunk_size_invalid():
 # ── Step 4 ────────────────────────────────────────────────────────────────────
 
 def test_step4_missing_models_invalid(tmp_path):
-    cfg = _cfg(sleap_inference={"centroid_model": None, "instance_model": None})
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={"models": [], "centroid_model": None, "instance_model": None})
     errors = validate_step_config(4, cfg)
-    assert any("centroid_model" in e for e in errors)
-    assert any("instance_model" in e for e in errors)
+    assert any("models" in e for e in errors)
 
 
 def test_step4_nonexistent_path_invalid(tmp_path):
-    cfg = _cfg(sleap_inference={
-        "centroid_model": str(tmp_path / "nope"),
-        "instance_model": str(tmp_path / "nope2"),
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "models": [str(tmp_path / "nope"), str(tmp_path / "nope2")],
     })
     errors = validate_step_config(4, cfg)
     assert errors
 
 
-def test_step4_existing_paths_valid(tmp_path):
+def test_step4_existing_paths_valid_new_style(tmp_path):
     cm = tmp_path / "centroid"
     im = tmp_path / "instance"
     cm.mkdir()
     im.mkdir()
-    cfg = _cfg(sleap_inference={
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "top_down",
+        "models": [str(cm), str(im)],
+        "batch_size": 4,
+        "max_instances": 8,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_existing_paths_valid_legacy_style(tmp_path):
+    cm = tmp_path / "centroid"
+    im = tmp_path / "instance"
+    cm.mkdir()
+    im.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
         "centroid_model": str(cm),
         "instance_model": str(im),
         "batch_size": 4,
@@ -99,14 +111,87 @@ def test_step4_existing_paths_valid(tmp_path):
     assert validate_step_config(4, cfg) == []
 
 
-def test_step4_bad_batch_size_invalid(tmp_path):
-    cm = tmp_path / "cm"
-    im = tmp_path / "im"
+def test_step4_bottomup_single_model_valid(tmp_path):
+    m = tmp_path / "bottomup"
+    m.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "bottom_up",
+        "models": [str(m)],
+        "batch_size": 4,
+        "max_instances": 8,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_multi_class_topdown_valid(tmp_path):
+    m = tmp_path / "mc_topdown"
+    m.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "multi_class_topdown",
+        "models": [str(m)],
+        "batch_size": 4,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_multi_class_topdown_two_models_valid(tmp_path):
+    cm = tmp_path / "centroid"
+    mc = tmp_path / "mc_topdown"
     cm.mkdir()
-    im.mkdir()
-    cfg = _cfg(sleap_inference={
-        "centroid_model": str(cm),
-        "instance_model": str(im),
+    mc.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "multi_class_topdown",
+        "models": [str(cm), str(mc)],
+        "batch_size": 4,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_multi_class_bottomup_valid(tmp_path):
+    m = tmp_path / "mc_bottomup"
+    m.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "multi_class_bottomup",
+        "models": [str(m)],
+        "batch_size": 4,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_single_instance_valid(tmp_path):
+    m = tmp_path / "single"
+    m.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "single_instance",
+        "models": [str(m)],
+        "batch_size": 4,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_movenet_thunder_valid():
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "movenet",
+        "models": ["movenet-thunder"],
+        "batch_size": 4,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_movenet_lightning_valid():
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "model_type": "movenet",
+        "models": ["movenet-lightning"],
+        "batch_size": 4,
+    })
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_bad_batch_size_invalid(tmp_path):
+    m = tmp_path / "model"
+    m.mkdir()
+    cfg = _cfg(tracking_backend="sleap", sleap_inference={
+        "models": [str(m)],
         "batch_size": 0,
         "max_instances": 8,
     })
@@ -174,3 +259,79 @@ def test_step6_no_rules():
 
 def test_unknown_step_no_errors():
     assert validate_step_config(99, DEFAULTS) == []
+
+
+# ── Step 4: DIPLOMAT backend ─────────────────────────────────────────────────
+
+def _diplomat_model_dir(base, name):
+    """A directory shaped like a sleap-nn training output."""
+    d = base / name
+    d.mkdir()
+    (d / "training_config.yaml").write_text("model_config: {}\n")
+    (d / "best.ckpt").write_bytes(b"")
+    return d
+
+
+def test_step4_diplomat_valid_models(tmp_path):
+    cm = _diplomat_model_dir(tmp_path, "centroid")
+    im = _diplomat_model_dir(tmp_path, "instance")
+    cfg = _cfg(tracking_backend="diplomat",
+               sleap_inference={"models": [str(cm), str(im)]})
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_diplomat_reuses_sleap_models(tmp_path):
+    """Model paths should not have to be stated twice."""
+    cm = _diplomat_model_dir(tmp_path, "centroid")
+    cfg = _cfg(tracking_backend="diplomat",
+               sleap_inference={"models": [str(cm)]},
+               diplomat={"models": []})
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_diplomat_own_models_win(tmp_path):
+    cm = _diplomat_model_dir(tmp_path, "centroid")
+    cfg = _cfg(tracking_backend="diplomat",
+               sleap_inference={"models": ["/does/not/exist"]},
+               diplomat={"models": [str(cm)]})
+    assert validate_step_config(4, cfg) == []
+
+
+def test_step4_diplomat_no_models_invalid():
+    cfg = _cfg(tracking_backend="diplomat", sleap_inference={"models": []})
+    errs = validate_step_config(4, cfg)
+    assert len(errs) == 1 and "No models configured" in errs[0]
+
+
+def test_step4_diplomat_rejects_exported_model_dir(tmp_path):
+    """DIPLOMAT loads checkpoints natively, so it needs the training output."""
+    d = tmp_path / "exported"
+    d.mkdir()
+    (d / "model.onnx").write_bytes(b"")
+    cfg = _cfg(tracking_backend="diplomat",
+               sleap_inference={"models": [str(d)]})
+    errs = validate_step_config(4, cfg)
+    assert any("training_config.yaml" in e for e in errs)
+    assert any("best.ckpt" in e for e in errs)
+
+
+def test_step4_diplomat_missing_dir_invalid(tmp_path):
+    cfg = _cfg(tracking_backend="diplomat",
+               sleap_inference={"models": [str(tmp_path / "nope")]})
+    errs = validate_step_config(4, cfg)
+    assert any("does not exist" in e for e in errs)
+
+
+def test_step4_diplomat_bad_storage_mode_invalid(tmp_path):
+    cm = _diplomat_model_dir(tmp_path, "centroid")
+    cfg = _cfg(tracking_backend="diplomat",
+               sleap_inference={"models": [str(cm)]},
+               diplomat={"predictor_settings": {"storage_mode": "nonsense"}})
+    errs = validate_step_config(4, cfg)
+    assert any("storage_mode" in e for e in errs)
+
+
+def test_step4_unknown_backend_invalid():
+    cfg = _cfg(tracking_backend="nonsense")
+    errs = validate_step_config(4, cfg)
+    assert len(errs) == 1 and "must be 'sleap' or 'diplomat'" in errs[0]

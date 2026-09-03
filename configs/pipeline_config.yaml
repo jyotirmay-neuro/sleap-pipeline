@@ -68,34 +68,263 @@ motion_detection:
 
 
 # ── Step 4: SLEAP Inference ───────────────────────────────────────────────────
+#
+# QUICK-START — choose your model type and fill in the models list:
+#
+#   Multi-animal top-down (most common):
+#     model_type: top_down
+#     models: [/path/to/centroid_model, /path/to/centered_instance_model]
+#
+#   Multi-animal top-down WITH identity classification:
+#     model_type: multi_class_topdown
+#     models: [/path/to/multi_class_topdown_model]           # centroid optional
+#     # OR: models: [/path/to/centroid_model, /path/to/multi_class_topdown_model]
+#
+#   Multi-animal bottom-up (PAF):
+#     model_type: bottom_up
+#     models: [/path/to/bottomup_model]
+#
+#   Multi-animal bottom-up WITH identity classification:
+#     model_type: multi_class_bottomup
+#     models: [/path/to/multi_class_bottomup_model]
+#
+#   Single animal:
+#     model_type: single_instance
+#     models: [/path/to/single_instance_model]
+#
+#   Google MoveNet (single animal, downloads from TF Hub — no path needed):
+#     model_type: movenet
+#     models: [movenet-thunder]    # or movenet-lightning (faster, less accurate)
+#
+# PARAMETER APPLICABILITY:
+#   param                  top_down  mc_topdown  bottom_up  mc_bottomup  single  movenet
+#   batch_size                ✓          ✓           ✓          ✓          ✓       ✓
+#   peak_threshold            ✓          ✓           ✓          ✓          ✓       ✓
+#   ensure_grayscale          ✓          ✓           ✓          ✓          ✓       ✓
+#   device                    ✓          ✓           ✓          ✓          ✓       ✓
+#   max_instances             ✓          ✗           ✓          ✗          ✗       ✗
+#   tracker / tracking_*      ✓          ✓           ✓          ✓         opt      ✗
+#   max_edge_length_ratio     ✗          ✗           ✓          ✗          ✗       ✗
+#   dist_penalty_weight       ✗          ✗           ✓          ✗          ✗       ✗
+#   (✗ = silently ignored when set for that type)
+
 sleap_inference:
-  centroid_model:  null            # REQUIRED: path to trained centroid model folder.
-  instance_model:  null            # REQUIRED: path to trained instance model folder.
-  batch_size:              4
-  device:                  "cuda:0"
-  peak_threshold:          0.35
-  max_instances:           8
-  ensure_grayscale:        true
-  tracking_window_size:    20
-  min_instance_peaks:      1
-  use_flow:                true
-  candidates_method:       "fixed_window"
-  track_matching_method:   "hungarian"
-  features:                "centroids"
-  scoring_method:          "euclidean_dist"
-  scoring_reduction:       "mean"
-  of_window_size:          13
-  of_max_levels:           3
-  of_img_scale:            0.75
-  min_new_track_points:    1
-  min_match_points:        1
-  filter_overlapping:      true
-  filter_overlapping_method:    "iou"
-  filter_overlapping_threshold: 0.75
-  filter_min_mean_node_score:   0.1
-  filter_min_instance_score:    0.1
+
+  # null = auto-infer (2 models → top_down; 1 model path → bottom_up;
+  #                    "movenet-*" string → movenet)
+  # Set explicitly to avoid ambiguity, especially for single_instance
+  # and multi_class variants.
+  model_type:   null
+
+  models: []
+
+  # ── Common (all model types) ───────────────────────────────────────────
+  batch_size:       4
+  peak_threshold:   0.2       # Min confidence map value to accept a peak [0–1].
+  ensure_grayscale: true      # Convert video frames to grayscale before inference.
+
+  # GPU / CPU selection:
+  #   "auto"  — pick the GPU with most free VRAM (recommended)
+  #   "cpu"   — force CPU-only inference (slow)
+  #   "0"     — specific GPU by index (0, 1, 2 …)
+  device:  "auto"
+
+  # ── Multi-animal only (top_down, bottom_up) ───────────────────────────
+  # Ignored for: multi_class_topdown, multi_class_bottomup, single_instance, movenet
+  max_instances:    8         # Hard cap on instances per frame.
+
+  # ── Tracking ──────────────────────────────────────────────────────────
+  # Applies to: top_down, multi_class_topdown, bottom_up, multi_class_bottomup,
+  #             single_instance (optional — set tracker: null to skip)
+  # NOT supported by: movenet (always skipped regardless of this setting)
+  #
+  # Set tracker: null to disable (e.g. if you plan to re-track offline).
+  tracker:             "flow"     # simple | flow | simplemaxtracks | flowmaxtracks | null
+  tracking_similarity: "instance" # instance | centroid | iou | normalized_instance | object_keypoint
+  tracking_match:      "greedy"   # greedy | hungarian
+  tracking_window:     5          # Frames back to search for candidate matches.
+  tracking_robust:     1.0        # Similarity quantile (1.0 = max = non-robust).
+
+  min_new_track_points:  0   # Min visible keypoints required to open a new track.
+  min_match_points:      0   # Min visible keypoints for a candidate to be matched.
+
+  # Instance count management (set to 0 to disable each feature)
+  target_instance_count:    0   # Cull frames to this many instances after tracking.
+  pre_cull_to_target:       0   # Non-zero: also cull BEFORE tracking.
+  pre_cull_iou_threshold:   0.0 # IOU threshold for pre-cull overlap removal.
+  post_connect_single_breaks: 0 # Non-zero: reconnect single-frame track breaks.
+  clean_instance_count:     0   # Target count for post-tracking cleanup pass.
+  clean_iou_threshold:      0.0 # IOU for post-tracking duplicate removal.
+
+  # Optical flow parameters (only used when tracker = flow or flowmaxtracks)
+  of_img_scale:    1.0    # Resize factor before computing flow (< 1 = faster).
+  of_window_size:  21     # Lucas-Kanade search window per pyramid level (px).
+  of_max_levels:   3      # Number of image pyramid levels.
+
+  # ── Bottom-up PAF scoring ──────────────────────────────────────────────
+  # ONLY applied when model_type = bottom_up.
+  # Silently ignored for all other model types.
+  #
+  # max_edge_length_ratio: candidate limb connections longer than this fraction
+  #   of the image diagonal are penalised. Smaller = stricter spatial constraint.
+  # dist_penalty_weight: how strongly the length penalty is applied.
+  #   1.0 = standard; > 1 = stricter; < 1 = more permissive.
+  max_edge_length_ratio:  0.25
+  dist_penalty_weight:    1.0
 
 
+
+
+# ── Step 4 backend selection ──────────────────────────────────────────────────
+# "diplomat" — DEFAULT. Pose estimation and identity assignment together,
+#              running Viterbi over the whole video instead of linking frame to
+#              frame. Holds identities better through occlusions, and writes a
+#              .dipui state file — which Step 7's correction UI requires, since
+#              it can re-run tracking on a corrected fragment.
+# "sleap"    — sleap-track: pose estimation, then frame-to-frame identity
+#              linking with the tracker configured above. No .dipui, so
+#              sessions tracked this way cannot be opened in the correction UI.
+#
+# Both write sleap_predictions/chunk_NNN.predictions.slp, so Steps 5, 6 and 8+
+# behave identically either way.
+tracking_backend: diplomat
+
+# Only read when tracking_backend is "diplomat".
+diplomat:
+
+  # Model directories. Empty = reuse sleap_inference.models above, so paths are
+  # stated once. DIPLOMAT loads SLEAP-NN checkpoints natively, so each
+  # directory must be a training output containing training_config.yaml and
+  # best.ckpt — not an exported model.
+  #   top_down: [<centroid_dir>, <centered_instance_dir>]
+  models: []
+
+  num_outputs:  null    # null = tracking.max_real_animals
+  batch_size:   null    # null = sleap_inference.batch_size
+  device:       null    # null = sleap_inference.device ("auto"|"cpu"|"0"|"cuda:0")
+
+  # SegmentedFramePassEngine is the multi-animal Viterbi tracker.
+  predictor: "SegmentedFramePassEngine"
+
+  # ── Detection ───────────────────────────────────────────────────────────────
+  # Confidence a centroid peak needs before a crop is taken for it. Lower finds
+  # more animals but also more spurious ones — the first knob to try when
+  # animals are being missed — though a 17-variant sweep found 0.05, 0.1 and
+  # 0.2 indistinguishable on this data (slot coverage 0.5009 / 0.5006 / 0.4978),
+  # so the detection bottleneck is NOT here. See max_cells_per_frame below.
+  peak_threshold: 0.1
+  # How many centroid candidates to keep, as a multiple of num_outputs.
+  # DIPLOMAT does not want one detection per animal — it wants a probability
+  # map that Viterbi picks a path through, and it caps cells itself via
+  # max_cells_per_frame. Capping at exactly num_outputs (slack 1.0) gives it no
+  # room: a real animal with a weak peak loses its slot to a spurious strong
+  # one. Raise for crowded/overlapping animals, lower if spurious tracks appear.
+  # Defaults to 1.0 (DIPLOMAT's original behaviour) because this knob has not
+  # been swept yet — and the sweep that HAS run says the centroid stage is not
+  # where animals are lost, so treat it as a hypothesis, not a fix.
+  peak_slack: 1.0
+  # Half-window in heatmap cells for sub-cell peak refinement. 0 or 1 disables.
+  refinement_kernel_size: 5
+
+  # ── Tracking ────────────────────────────────────────────────────────────────
+  # Passed to the predictor verbatim. Every value is stated explicitly so a
+  # future DIPLOMAT release cannot silently change results. These match
+  # DIPLOMAT 0.4.x defaults except include_skeleton — see
+  # workflow_scripts/DIPLOMAT_STEP2_ACTIONS.md for the measurements behind it.
+  # `diplomat predictors list_settings SegmentedFramePassEngine` lists them all.
+  predictor_settings:
+
+    threshold:               0.001   # min heatmap value kept when sparsifying
+    # Cap on sparse cells kept per body part per frame. THE dominant quality
+    # knob on this data, by a wide margin. A frame is only usable as a segment
+    # seed if every animal is detected in it (FixFrame scores it -inf
+    # otherwise), and this cap is what starves that condition. Measured over a
+    # 9948-frame, 6-animal session:
+    #     cap   slot coverage   frames with all 6   fragments   runtime
+    #     100         0.501             0.034            99      2212 s
+    #     500         0.762             0.488            64      1004 s
+    #    2000         0.836             0.610            63     14703 s
+    # 500 is the sweet spot: 14x more usable seed frames than the old default
+    # AND faster than it. 2000 buys another 12 points of all-6 for 14.6x the
+    # runtime — worth it only for a final, quality-critical pass.
+    max_cells_per_frame:     500
+    sparsification_mode:     OFFSET_DOMINATION
+    sparse_upscale_spread:   0.1     # only used when mode is UPSCALE
+    relaxed_maximum_radius:  0       # cells; 0 disables relaxed maxima
+
+    # Frames per Viterbi segment. Each segment is seeded by one "fix frame",
+    # and FixFrame scores a frame -inf unless EVERY body is detected in it
+    # (fix_frame.py:compute_single_score). With per-animal detection well below
+    # 1.0, few frames qualify, so a body unassigned at the seed stays occluded —
+    # location held constant, likelihood 0 — for the WHOLE segment. That is why
+    # a 200-frame setting produced 199-frame frozen runs on real data. Smaller
+    # segments mean more seeds and shorter worst-case freezes, at more runtime.
+    # Left at DIPLOMAT's default: the sweep found segment_size 1000 gave the
+    # fewest track fragments (53 vs 99) at unchanged coverage, so smaller is
+    # not obviously better once max_cells_per_frame is no longer starving the
+    # seed frames. Worth re-sweeping now that that cap has changed.
+    segment_size:            200
+    assignment_algorithm:    hungarian   # hungarian (optimal) | greedy (faster)
+    outlier_threshold:       3.0     # z-score for skeletal-distance outliers
+
+    # Must stay disk-backed ("hybrid" or "disk"): the .dipui that
+    # `diplomat interact` needs is only written when it is. "memory" is faster
+    # but leaves you unable to correct the run afterwards.
+    storage_mode:            hybrid
+    memory_cache_size:       100
+    thread_count:            null    # null = os.cpu_count(); 0 = single-threaded
+
+    debug:                   false
+    export_frame_path:       null
+    export_final_probs:      true
+    export_all_info:         false
+
+    full_passes:
+      - - ClusterFrames
+        - minimum_cluster_size: 0.1
+          max_throwaway_count:  10
+          clustering_mode:      COMPLETE
+          cluster_with:         ALL
+      - - OptimizeStandardDeviation
+        - bin_size:          2
+          ignore_bins_below: 1
+          std_multiplier:    3
+          DEBUG:             false
+      - - CreateSkeleton
+        - linked_parts:   null     # null = use the project skeleton; false = no skeleton
+          part_weights:   null
+          bin_size:       2
+          bin_offset:     0
+          max_amplitude:  1
+          min_amplitude:  0.2
+          std_multiplier: 1
+          DEBUG:          false
+
+    segmented_passes:
+      - - MITViterbi
+        - standard_deviation:             auto   # 'auto' uses OptimizeStandardDeviation
+          amplitude:                      1
+          lowest_value:                   0
+          obscured_probability:           1.0e-08
+          enter_state_probability:        1.0e-12
+          enter_state_exit_probability:   0.9999
+          obscured_survival_max:          50     # candidates kept per frame
+          gaussian_plateau:               null
+          square_distances:               false
+          lowest_skeleton_score:          -.inf
+          occluded_transition_probability: 0.5
+
+          # Deliberate deviation from DIPLOMAT's default of true.
+          # CreateSkeleton learns skeletal distances across the WHOLE video; on
+          # long, sparse input those statistics degrade, this term then
+          # suppresses correct candidates, and the bad skeleton also poisons
+          # fix-frame selection. Measured on a 9948-frame video: identical
+          # frames scored 3.72 bodies/frame inside a 2000-frame run but 0.00
+          # inside the full run; turning it off took 0.74 -> 4.14 bodies/frame.
+          # To re-enable, ease skeleton_weight up from 0.01-0.05 rather than
+          # flipping straight back to true.
+          include_skeleton: false
+          skeleton_weight:  0.1
 # ── Step 6: Stitch + Merge ────────────────────────────────────────────────────
 chunk_matching:
   max_link_dist:      80.0     # Max px distance to match the same animal across chunks.
@@ -110,6 +339,17 @@ stitching:
 # ── Step 7: Reconstruct ───────────────────────────────────────────────────────
 interpolation:
   max_interp_frames:  25       # Max interior NaN gap length to linearly interpolate.
+
+
+# ── Keypoint filtering (Phase B) ───────────────────────────────────────────
+# Applied before metric computation when movement library is installed.
+filtering:
+  method: "median"               # median | savgol | none
+  window_sec: 0.1                # rolling window size in seconds
+  confidence_threshold: 0.0      # drop keypoints with SLEAP score below this
+                                  # 0.0 = disabled (no confidence filtering)
+                                  # requires SLEAP predictions with confidence scores
+  max_interp_gap_frames: 15      # maximum NaN run to fill (0 = use interpolation.max_interp_frames)
 
 
 # ── Step 8: Metrics ───────────────────────────────────────────────────────────
