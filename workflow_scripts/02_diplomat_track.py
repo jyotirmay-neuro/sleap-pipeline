@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""
+02_diplomat_track.py
+====================
+Run DIPLOMAT tracking over the motion-shortened video produced by Step 1.
+
+This is a thin wrapper around DIPLOMAT's own tracking entry point. DIPLOMAT
+loads the SLEAP-NN (PyTorch) checkpoints natively through its `sleap` frontend,
+so there is no model-conversion step and no ONNX anywhere in the pipeline.
+
+Why call the API instead of the `diplomat track` CLI:
+  * the CLI expects literal-list syntax for two model directories
+    (`-c "[/path/centroid, /path/instance]"`); space-separated paths are
+    silently joined into a single path and every frontend then fails to verify.
+  * predictor settings are a nested dict, which would have to be spelled out as
+    a literal on the command line.
+  Passing real Python objects to `diplomat.track_with` avoids both.
+
+Inputs
+------
+  <session_dir>/motion_chunks/motion_shortened_*.avi   (normally a single file)
+  <centroid_model>/   best.ckpt + training_config.yaml
+  <instance_model>/   best.ckpt + training_config.yaml
+
+Output
+------
+  <session_dir>/diplomat_predictions/motion_shortened_NNN.csv
+  <session_dir>/diplomat_predictions/motion_shortened_NNN.dipui
+
+DIPLOMAT names its own output `<video>.diplomat_<Predictor><suffix>.csv` and
+writes it next to the video; we move it to the shorter, chunk-ordered name that
+Step 3 expects.
+
+Usage
+-----
+  python 02_diplomat_track.py /path/to/session_dir \
+      --centroid-model /path/to/centroid/trial4 \
+      --instance-model /path/to/centered_instance/trial4 \
+      --num-animals 6 --batch-size 4
+"""
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Import order matters
+# ══════════════════════════════════════════════════════════════════════════════
+# Importing tensorflow before torchvision segfaults the interpreter (exit 139)
+# in this environment. DIPLOMAT loads every installed frontend at import time
+# and the order varies between runs, so if a TF-backed frontend (deeplabcut,
+# sleap_legacy) is present it can win the race and take the process down.
+# Importing torchvision first makes the safe order unconditional.
+import torchvision  # noqa: F401  (must precede any tensorflow import)
+
+import argparse
+import logging
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+import yaml
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+DEFAULT_PREDICTOR = "SegmentedFramePassEngine"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Config / discovery
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _load_config(config_path: Optional[Path] = None) -> dict:
+    for p in [config_path, Path("workflow_config.yaml"),
+              Path(__file__).parent / "workflow_config.yaml"]:
+        if p and p.exists():
+            with open(p) as f:
+                return yaml.safe_load(f) or {}
+    return {}
+
+
+def _discover_chunks(session_dir: Path) -> List[Path]:
+    for subdir in ("motion_chunks", "videos", "."):
+        d = session_dir / subdir if subdir != "." else session_dir
+        chunks = sorted(d.glob("motion_shortened_*.avi"))
+        if chunks:
+            log.info(f"Chunks dir: {d}")
+            return chunks
+    log.error(f"No motion_shortened_*.avi under {session_dir}")
+    return []
+
+
+def _validate_model_dir(name: str, model_dir: Path) -> None:
+    """Check a SLEAP-NN model directory has what DIPLOMAT needs."""
+    if not model_dir.is_dir():
+        log.error(f"{name} model directory does not exist: {model_dir}")
+        sys.exit(1)
+
+    missing = [
+        f for f in ("training_config.yaml", "best.ckpt")
+        if not (model_dir / f).is_file()
+    ]
+    if missing:
+        log.error(f"{name} model directory {model_dir} is missing: {missing}")
+        sys.exit(1)
+
+    log.info(f"  {name}: {model_dir}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Tracking
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _collect_outputs(chunk: Path, out_csv: Path) -> bool:
+    """Move DIPLOMAT's output next to the other predictions, under our name.
+
+    DIPLOMAT writes `<video>.diplomat_<Predictor><suffix>.csv` beside the video.
+    Returns True if a CSV was found and moved.
+    """
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    # DIPLOMAT resolves the video path before deciding where to write, so when
+    # the chunk is a symlink its output lands next to the *real* file, not next
+    # to the link. Look in both places.
+    search_dirs = [chunk.parent]
+    real_parent = chunk.resolve().parent
+    if real_parent != chunk.parent:
+        search_dirs.append(real_parent)
+
+    produced = []
+    for d in search_dirs:
+        produced += sorted(d.glob(f"{chunk.name}.diplomat_*.csv"))
+        produced += sorted(d.glob(f"{chunk.resolve().name}.diplomat_*.csv"))
+    # A directory can appear twice via different globs; keep unique paths.
+    produced = sorted({p.resolve(): p for p in produced}.values())
+
+    if not produced:
+        log.error(f"  DIPLOMAT produced no CSV for {chunk.name}; looked in "
+                  f"{[str(d) for d in search_dirs]}")
+        return False
+    if len(produced) > 1:
+        log.warning(f"  several CSVs for {chunk.name}, taking newest: "
+                    f"{[p.name for p in produced]}")
+        produced.sort(key=lambda p: p.stat().st_mtime)
+
+    shutil.move(str(produced[-1]), str(out_csv))
+    log.info(f"  wrote: {out_csv}")
+
+    # Keep the .dipui alongside it so `diplomat interact` can reopen the run.
+    # SegmentedFramePassEngine only writes one when it is backed by disk, so
+    # with `storage_mode: memory` there is nothing to move and this is a no-op.
+    for d in search_dirs:
+        found = sorted(d.glob(f"{chunk.stem}*.dipui"))
+        if not found:
+            continue
+        target = out_csv.with_suffix(".dipui")
+        try:
+            shutil.move(str(found[0]), str(target))
+            log.info(f"  kept dipui: {target.name}")
+        except OSError as e:
+            log.warning(f"  could not move {found[0].name}: {e}")
+        break
+
+    return True
+
+
+def _track_chunk(
+    chunk: Path,
+    out_csv: Path,
+    centroid_dir: Path,
+    instance_dir: Path,
+    num_animals: int,
+    batch_size: int,
+    predictor_name: str,
+    predictor_settings: Optional[dict],
+    extra_model_args: dict,
+) -> bool:
+    import diplomat
+
+    settings = dict(predictor_settings or {})
+    # Pin the .dipui next to the video so we can find and rename it
+    # deterministically; left unset, SFPE appends a timestamp to the stem.
+    # This path is ours to manage, so it overrides any value from the config.
+    if settings.get("dipui_file"):
+        log.warning("  ignoring dipui_file from the config — this script sets it")
+    settings["dipui_file"] = str(chunk.with_suffix(".dipui"))
+
+    if str(settings.get("storage_mode", "hybrid")).lower() == "memory":
+        log.warning(
+            "  storage_mode is 'memory': no .dipui will be written, so this run "
+            "cannot be opened later with `diplomat interact`. Use 'hybrid' or "
+            "'disk' if you want to correct these tracks.")
+
+    t_start = time.monotonic()
+    try:
+        diplomat.track_with(
+            config=[str(centroid_dir), str(instance_dir)],
+            videos=[str(chunk)],
+            num_outputs=num_animals,
+            batch_size=batch_size,
+            predictor=predictor_name,
+            predictor_settings=settings,
+            **extra_model_args,
+        )
+    except SystemExit as e:
+        # DIPLOMAT calls sys.exit(1) when no frontend matches the config.
+        log.error(f"  DIPLOMAT exited during {chunk.name} (code {e.code})")
+        return False
+    except Exception as e:
+        log.error(f"  DIPLOMAT failed on {chunk.name}: {type(e).__name__}: {e}")
+        return False
+
+    log.info(f"  {chunk.name} tracked in {time.monotonic() - t_start:.0f}s")
+    return _collect_outputs(chunk, out_csv)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Driver
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("session_dir", type=Path)
+    ap.add_argument("--config", type=Path, default=None)
+    ap.add_argument("--centroid-model", type=Path, default=None)
+    ap.add_argument("--instance-model", type=Path, default=None)
+    ap.add_argument("--num-animals", type=int, default=None)
+    ap.add_argument("--batch-size", type=int, default=None)
+    ap.add_argument("--predictor", default=None,
+                    help=f"DIPLOMAT predictor plugin (default {DEFAULT_PREDICTOR})")
+    ap.add_argument("--peak-threshold", type=float, default=None,
+                    help="Centroid confidence threshold for peak detection")
+    ap.add_argument("--refinement-kernel-size", type=int, default=None,
+                    help="Integral-refinement window, in heatmap cells. "
+                         "0 or 1 disables sub-cell refinement.")
+    ap.add_argument("--gpu-index", type=int, default=None)
+    ap.add_argument("--use-cpu", action="store_true")
+    ap.add_argument("--chunk", type=str, default=None,
+                    help="Only process this chunk stem, e.g. motion_shortened_000")
+    ap.add_argument("--force", action="store_true",
+                    help="Re-track chunks whose output CSV already exists")
+    args = ap.parse_args()
+
+    cfg = _load_config(args.config)
+    dip_cfg = cfg.get("diplomat", {}) or {}
+
+    centroid_dir = args.centroid_model or Path(cfg.get("centroid_model", ""))
+    instance_dir = args.instance_model or Path(cfg.get("instance_model", ""))
+    num_animals = (args.num_animals or cfg.get("n_animals")
+                   or dip_cfg.get("num_outputs", 6))
+    batch_size = args.batch_size or cfg.get("batch_size", 4)
+    predictor_name = (args.predictor or dip_cfg.get("predictor")
+                      or DEFAULT_PREDICTOR)
+    predictor_settings = dip_cfg.get("predictor_settings") or None
+
+    # Normalise the legacy lower-case predictor name.
+    if predictor_name.lower() == "segmented_frame_passes":
+        predictor_name = DEFAULT_PREDICTOR
+
+    # Routed through to the frontend's load_models by DIPLOMAT. CLI beats
+    # config; anything left unset keeps DIPLOMAT's own default. `is not None`
+    # rather than `or`, since 0 is meaningful for both numeric settings.
+    def _pick(cli_value, key):
+        return cli_value if cli_value is not None else dip_cfg.get(key)
+
+    extra_model_args = {}
+    for key, value in (
+        ("peak_threshold", _pick(args.peak_threshold, "peak_threshold")),
+        ("refinement_kernel_size",
+         _pick(args.refinement_kernel_size, "refinement_kernel_size")),
+    ):
+        if value is not None:
+            extra_model_args[key] = value
+
+    # Device: `--use-cpu` / `--gpu-index` win, else the config's `device`
+    # string ("cuda:0", "cuda", "cpu").
+    device = str(dip_cfg.get("device", "") or "").strip().lower()
+    if args.use_cpu or device == "cpu":
+        extra_model_args["use_cpu"] = True
+    elif args.gpu_index is not None:
+        extra_model_args["gpu_index"] = args.gpu_index
+    elif device.startswith("cuda:"):
+        try:
+            extra_model_args["gpu_index"] = int(device.split(":", 1)[1])
+        except ValueError:
+            log.warning(f"Could not parse device {device!r} — letting DIPLOMAT choose.")
+
+    log.info("Validating model directories...")
+    _validate_model_dir("centroid", centroid_dir)
+    _validate_model_dir("instance", instance_dir)
+
+    chunks = _discover_chunks(args.session_dir)
+    if not chunks:
+        sys.exit(1)
+    if args.chunk:
+        chunks = [c for c in chunks if c.stem == args.chunk]
+        if not chunks:
+            log.error(f"No chunk {args.chunk!r}")
+            sys.exit(1)
+
+    out_dir = args.session_dir / "diplomat_predictions"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    log.info(f"\nSession:   {args.session_dir}")
+    log.info(f"Chunks:    {len(chunks)}")
+    log.info(f"Animals:   {num_animals}")
+    log.info(f"Batch:     {batch_size}")
+    log.info(f"Predictor: {predictor_name}")
+
+    failed = []
+    for chunk in chunks:
+        out_csv = out_dir / f"{chunk.stem}.csv"
+        if out_csv.exists() and not args.force:
+            log.info(f"  SKIP {chunk.name} (output exists, use --force to redo)")
+            continue
+        log.info(f"\n{'=' * 60}\nProcessing: {chunk.name}")
+        ok = _track_chunk(
+            chunk=chunk,
+            out_csv=out_csv,
+            centroid_dir=centroid_dir,
+            instance_dir=instance_dir,
+            num_animals=num_animals,
+            batch_size=batch_size,
+            predictor_name=predictor_name,
+            predictor_settings=predictor_settings,
+            extra_model_args=extra_model_args,
+        )
+        if not ok:
+            failed.append(chunk.name)
+
+    print()
+    if failed:
+        log.error(f"{len(failed)}/{len(chunks)} FAILED: {failed}")
+        sys.exit(1)
+    log.info(f"All {len(chunks)} chunk(s) done → {out_dir}")
+    log.info("Next step — post-processing:")
+    log.info(f"    python 03_post_processing.py {args.session_dir}")
+
+
+if __name__ == "__main__":
+    main()

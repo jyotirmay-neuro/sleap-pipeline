@@ -1,0 +1,302 @@
+# workflow_config.yaml
+# ====================
+# Configuration for workflow scripts (00 to 03).
+# Place next to the scripts, in your session_dir, or in cwd.
+
+# =============================================================================
+# 1. MODEL PATHS (SLEAP v2 PyTorch checkpoints)
+# =============================================================================
+# Directories containing the trained SLEAP-NN (PyTorch) models. Passed straight
+# to DIPLOMAT, which loads the checkpoints natively -- no conversion step.
+# Each must have: best.ckpt + training_config.yaml
+centroid_model: "/home/jyotirmay/Documents/cockroach_in_sleap/models/centroid/trial4"
+instance_model: "/home/jyotirmay/Documents/cockroach_in_sleap/models/centered_instance/trial4"
+
+# Output suffix appended to each vid_folder name for the analysed output.
+output_suffix: "_analysed"
+video_extensions: ["mp4", "avi", "mov", "mkv"]
+
+
+# =============================================================================
+# 2. EXPERIMENTAL SUBJECTS & ARENA
+# =============================================================================
+n_animals: 6
+
+# Arena crop rectangle [x, y, w, h] in original uncropped frame pixels.
+# Only used when skip_gui is true; otherwise it is drawn in the GUI.
+# null = no crop, run on the full frame.
+crop: null
+
+# Named arena zones and object regions. Any number of each is fine.
+#
+# With the GUI (skip_gui: false) the names below become the layers offered for
+# drawing, and you can add more by drawing several shapes in one layer (they
+# become name, name_2, …) or by adding a zone_X / object_X layer in napari.
+#
+# With skip_gui: true nothing is drawn, so each entry needs its own polygon:
+#   zones:
+#     - name: center
+#       points: [[100, 100], [100, 400], [400, 400], [400, 100]]
+# Coords are [y, x] (row, col) in the CROPPED frame coordinate system.
+# An entry with no points is reported as a warning and yields no measurements.
+zones:
+  - name: target
+objects:
+  - name: target
+
+
+# =============================================================================
+# 3. DIPLOMAT INFERENCE
+# =============================================================================
+# Number of frames per GPU batch. Higher = faster but more VRAM.
+batch_size: 4
+
+# DIPLOMAT-specific settings
+diplomat:
+  # Number of animals (overrides n_animals for diplomat call)
+  num_outputs: 6
+  # Predictor plugin (DIPLOMAT class name). SegmentedFramePassEngine = the
+  # multi-animal Viterbi tracker. ArgMax = simple per-frame max (fast, no
+  # tracking). Legacy lower-case 'segmented_frame_passes' auto-mapped.
+  predictor: "SegmentedFramePassEngine"
+
+  # Compute device for the pose models. "cuda:0" picks GPU 0, "cuda" lets
+  # torch choose, "cpu" forces CPU. Overridden by --gpu-index / --use-cpu.
+  device: "cuda:0"
+
+  # ── Frontend (detection) settings ────────────────────────────────────────
+  # These reach DIPLOMAT's sleap frontend, i.e. how poses are read out of the
+  # models, as opposed to predictor_settings below which govern tracking.
+
+  # Confidence a centroid peak needs before a crop is taken for it. Lower
+  # finds more animals but also more spurious ones. The centroid model
+  # currently finds ~4.9 of 6 animals per frame, so this is the first knob to
+  # try if animals are missing. Set null to fall back to DIPLOMAT's default.
+  peak_threshold: 0.1
+
+  # Half-window, in heatmap cells, for sub-cell peak refinement. 0 or 1
+  # disables refinement and is noticeably faster; offsets are computed with
+  # separable correlations, so the cost is modest either way.
+  refinement_kernel_size: 5
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Predictor settings — the tracking algorithm itself.
+  #
+  # Measured 2026-09-02 on 11214 (9948-frame motion-shortened video).
+  # ─────────────────────────────────────────────────────────────────────────
+  predictor_settings:
+
+    # Every value below is stated explicitly rather than left to DIPLOMAT's
+    # defaults, so a future DIPLOMAT release cannot silently change how this
+    # pipeline behaves. All of them match DIPLOMAT 0.4.x defaults EXCEPT
+    # `include_skeleton`, which is called out where it appears.
+    #
+    # To retune, edit here — the step scripts pass this block through verbatim,
+    # they do not second-guess it. `diplomat predictors list_settings
+    # SegmentedFramePassEngine` prints the authoritative list.
+    #
+    # Note: `dipui_file` is deliberately absent. 02_diplomat_track.py sets it
+    # per video so the correction-UI state lands on a predictable path.
+
+    # ── Sparsification: which heatmap cells survive into tracking ────────────
+    # Cells below this probability are dropped before Viterbi sees them.
+    threshold: 0.001
+    # Hard cap on cells kept per body part per frame, after thresholding.
+    # Measured: 50 loses 1-3 animals per frame on our data, 500 recovers most,
+    # 2000 recovers all. null = no cap.
+    max_cells_per_frame: 100
+    # How offsets are applied when sparsifying. IGNORE_OFFSETS, OFFSET_DOMINATION,
+    # OFFSET_COMBINATION, OFFSET_SUMMATION or UPSCALE.
+    sparsification_mode: OFFSET_DOMINATION
+    # Only used when sparsification_mode is UPSCALE.
+    sparse_upscale_spread: 0.1
+    # Radius (in cells, not pixels) for relaxed maximum selection. 0 disables.
+    relaxed_maximum_radius: 0
+
+    # ── Segmentation and assignment ─────────────────────────────────────────
+    # Frames per segment for the segmented passes. Measured to have no effect
+    # on output quality here (1500 vs 200 gave 1.50 vs 1.52 bodies/frame).
+    segment_size: 200
+    # 'hungarian' is optimal, 'greedy' is faster and may swap identities.
+    assignment_algorithm: hungarian
+    # z-score above which a pose counts as an outlier in the skeletal distance
+    # distribution.
+    outlier_threshold: 3.0
+
+    # ── Storage ─────────────────────────────────────────────────────────────
+    # 'disk', 'hybrid' or 'memory'. MUST be disk-backed ('disk' or 'hybrid'):
+    # SegmentedFramePassEngine only writes the .dipui that `diplomat interact`
+    # needs when backed by disk. With 'memory' you get tracking output but no
+    # way to open the correction UI afterwards.
+    storage_mode: hybrid
+    # Frames held in the in-RAM LIFO cache when storage is disk-backed.
+    memory_cache_size: 100
+
+    # ── Parallelism ─────────────────────────────────────────────────────────
+    # Threads for the segmented passes. null = os.cpu_count(), 0 = single
+    # threaded. The GIL limits the gain, since MITViterbi is numpy per frame.
+    thread_count: null
+
+    # ── Debug / export ──────────────────────────────────────────────────────
+    debug: false
+    # Path to dump post forward-backward frames for debugging, or null.
+    export_frame_path: null
+    export_final_probs: true
+    export_all_info: false
+
+    # ── Full-video passes, run once before segmentation ─────────────────────
+    full_passes:
+      - - ClusterFrames
+        - # Smallest allowed cluster, relative to the mean cluster size.
+          minimum_cluster_size: 0.1
+          max_throwaway_count: 10
+          # SINGLE, COMPLETE, AVERAGE, WEIGHTED or WARD.
+          clustering_mode: COMPLETE
+          # ALL nodes, or only PEAKS.
+          cluster_with: ALL
+
+      - - OptimizeStandardDeviation
+        - # Fits one transition std-dev for the whole video, consumed by
+          # MITViterbi's `standard_deviation: auto`.
+          bin_size: 2
+          ignore_bins_below: 1
+          std_multiplier: 3
+          DEBUG: false
+
+      - - CreateSkeleton
+        - # Learns skeletal distance distributions across the whole video.
+          # Kept in the pass list so the skeleton is still built and available;
+          # MITViterbi below is what decides whether to *use* it.
+          # Set linked_parts: false to disable this pass outright.
+          linked_parts: null
+          part_weights: null
+          bin_size: 2
+          bin_offset: 0
+          max_amplitude: 1
+          min_amplitude: 0.2
+          std_multiplier: 1
+          DEBUG: false
+
+    # ── Per-segment passes ──────────────────────────────────────────────────
+    segmented_passes:
+      - - MITViterbi
+        - # std-dev of the 2D Gaussian transition curve. 'auto' uses the value
+          # fitted by OptimizeStandardDeviation, else 1. Measured: pinning this
+          # to 10 changed nothing (1.53 vs 1.50 bodies/frame).
+          standard_deviation: auto
+          amplitude: 1
+          lowest_value: 0
+          # Prior probability of any obscured-state cell.
+          obscured_probability: 1.0e-08
+          enter_state_probability: 1.0e-12
+          enter_state_exit_probability: 0.9999
+          # Max candidate points kept per frame; the strongest survive.
+          obscured_survival_max: 50
+          gaussian_plateau: null
+          square_distances: false
+          lowest_skeleton_score: -.inf
+          # How much less likely an occluded transition is than an in-frame one.
+          occluded_transition_probability: 0.5
+
+          # ── THE ONE DELIBERATE DEVIATION FROM DIPLOMAT DEFAULTS ──
+          # Default is true. We set false by measurement.
+          #
+          # CreateSkeleton learns skeletal distances over the WHOLE video. On
+          # long, sparse input those statistics degrade, this term then
+          # suppresses correct candidates, and the bad skeleton also poisons
+          # fix-frame selection, dropping segments into a degraded sequential
+          # fallback. The effect is catastrophic and scales with video length:
+          # identical frames scored 3.72 bodies/frame inside a 2000-frame run
+          # but 0.00 inside a 9948-frame run. Turning it off at full length
+          # took 0.74 -> 4.14 bodies/frame, coverage 0.079 -> 0.389.
+          #
+          # If you re-enable it, prefer easing skeleton_weight up from a small
+          # value (0.01-0.05) over flipping straight back to true, and re-check
+          # with diagnostics/cmp_bodies.py at your real video length.
+          include_skeleton: false
+          # Weight of skeletal transitions. Ignored while include_skeleton is
+          # false. DIPLOMAT's default is 0.1.
+          skeleton_weight: 0.1
+
+# =============================================================================
+# 4. PRE-PROCESSING (01_pre_sleap.py — same as before)
+# =============================================================================
+threshold: 10       # pixel-difference threshold for motion detection
+min_area: 100       # minimum contour area (px²) to count as motion
+kernel: 21          # Gaussian blur kernel width (must be odd)
+chunk_frames: 0     # 0 = do NOT split the motion-shortened video (single file).
+                    # Deliberate: DIPLOMAT does its own internal segmentation,
+                    # and it must see the whole video in one run. Splitting it
+                    # ourselves would produce one .dipui per piece, and
+                    # `diplomat interact` opens those sequentially rather than
+                    # as one timeline — so correction would happen chunk by
+                    # chunk instead of over the whole recording.
+                    # Motion shortening itself stays on: it is what keeps the
+                    # neural net off frames where nothing moves. Step 03 maps
+                    # the shortened timeline back to full video length using
+                    # frame_remap_000.csv.
+                    # Set a positive value only if a video will not fit in RAM.
+
+# ── Region marking (step 01) ─────────────────────────────────────────────────
+# The three switches below are independent of one another.
+
+# true  = never open the napari GUI; take crop/ocr_region/zones/objects from
+#         this file instead. Use for headless runs over SSH.
+# false = open the GUI to mark regions (needs a display).
+skip_gui: false
+
+# true = do not crop; run motion detection on the full frame. The GUI still
+# opens for zones, objects and the OCR region unless skip_gui is also true.
+skip_crop: false
+
+# ── Timestamp OCR (step 01) ──────────────────────────────────────────────────
+# true = skip timestamp extraction entirely; no OCR region is asked for.
+skip_ocr: false
+# [x0, y0, x1, y1] in uncropped frame pixels, or null to mark it in the GUI.
+ocr_region: null
+# Sample every Nth frame for OCR. 1 = every frame.
+ocr_every: 1
+
+
+# =============================================================================
+# 5. POST-PROCESSING
+# =============================================================================
+fps: 15.0
+freeze_threshold: 1.0  # velocity below this (px/s) counts as freezing
+
+# Stitching parameters (for multi-chunk reassembly)
+max_animals: 6
+max_link_dist: 150.0
+max_stitch_gap: 30
+stitch_dist_thresh: 200.0
+heading_weight: 0.3
+no_link_cost: 300.0
+max_interp_frames: 15
+
+# Labelled video rendering
+# true = skip rendering labelled_video.mp4 in step 03. Rendering is the slowest
+# part of post-processing (~4 min for 11.5k frames) and produces a ~1 GB file,
+# so turn it off while iterating on tracking parameters.
+skip_labelled_video: false
+
+labelled_video:
+  trail_length_frames: 60
+  node_radius_px: 3
+  edge_width_px: 1
+  node_alpha: 180
+  trail_alpha_max: 200
+  trail_alpha_min: 10
+  arena_crop: true
+
+# Track colours (hex, cycled across tracks)
+colours:
+  tracks:
+    - "#FF0000"
+    - "#00FF00"
+    - "#0000FF"
+    - "#FFFF00"
+    - "#FF00FF"
+    - "#00FFFF"
+    - "#FF8000"
+    - "#8000FF"
+
