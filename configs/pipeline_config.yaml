@@ -259,11 +259,13 @@ diplomat:
     # location held constant, likelihood 0 — for the WHOLE segment. That is why
     # a 200-frame setting produced 199-frame frozen runs on real data. Smaller
     # segments mean more seeds and shorter worst-case freezes, at more runtime.
-    # Left at DIPLOMAT's default: the sweep found segment_size 1000 gave the
-    # fewest track fragments (53 vs 99) at unchanged coverage, so smaller is
-    # not obviously better once max_cells_per_frame is no longer starving the
-    # seed frames. Worth re-sweeping now that that cap has changed.
-    segment_size:            200
+    # Chosen by a full 2x2x2 factorial (max_cells x segment_size x skeleton)
+    # on a 4000-frame clip of 11214, scored on two axes:
+    #   - coverage/continuity   (workflow_scripts/diagnostics/  results.csv)
+    #   - pose plausibility     (workflow_scripts/diagnostics/pose_plausibility.py)
+    # 1000 gave fewer track fragments than 200 in every cell (49 vs 64 at
+    # cap500/skelOff, 43 vs 72 at cap2000/skel0.01) for a small coverage cost.
+    segment_size:            1000
     assignment_algorithm:    hungarian   # hungarian (optimal) | greedy (faster)
     outlier_threshold:       3.0     # z-score for skeletal-distance outliers
 
@@ -317,14 +319,29 @@ diplomat:
           # Deliberate deviation from DIPLOMAT's default of true.
           # CreateSkeleton learns skeletal distances across the WHOLE video; on
           # long, sparse input those statistics degrade, this term then
-          # suppresses correct candidates, and the bad skeleton also poisons
-          # fix-frame selection. Measured on a 9948-frame video: identical
-          # frames scored 3.72 bodies/frame inside a 2000-frame run but 0.00
-          # inside the full run; turning it off took 0.74 -> 4.14 bodies/frame.
-          # To re-enable, ease skeleton_weight up from 0.01-0.05 rather than
-          # flipping straight back to true.
-          include_skeleton: false
-          skeleton_weight:  0.1
+          # ON at a low weight. This was off, on the strength of a sweep that
+          # only measured detection coverage and identity continuity -- none of
+          # which is what a skeleton prior is for. Scoring pose *shape* as well
+          # reversed the conclusion in all four factorial pairs:
+          #
+          #   pair              implausible segment lengths   folded bodies
+          #   cap500/seg200        0.2524 -> 0.0310            0.1213 -> 0.0098
+          #   cap500/seg1000       0.2673 -> 0.0299            0.1121 -> 0.0028
+          #   cap2000/seg200       0.2119 -> 0.0540            0.1044 -> 0.0029
+          #   cap2000/seg1000      0.1353 -> 0.0465            0.0668 -> 0.0036
+          #
+          # With it off, a fifth of frames have a head or cercal at an
+          # impossible distance from the thorax and a tenth have the body
+          # folded past 60 degrees. Those frames still count toward coverage,
+          # so skeleton-off "wins" on coverage partly by admitting garbage:
+          # discounting coverage by the plausible fraction, skeleton-on gives
+          # MORE usable data in every pair. Heading, turning angle and body
+          # orientation all depend on this geometry being right.
+          #
+          # Weight matters: 0.05 was measured as harmful (bodies/frame 3.99 ->
+          # 2.18). 0.01 is the only interior value tested so far.
+          include_skeleton: true
+          skeleton_weight:  0.01
 # ── Step 6: Stitch + Merge ────────────────────────────────────────────────────
 chunk_matching:
   max_link_dist:      80.0     # Max px distance to match the same animal across chunks.
@@ -362,6 +379,32 @@ metrics:
   interaction_vicinity_px:   100.0    # px from object boundary for interaction.
   zone_boundary_width_px:    40.0     # Width of annulus inside each zone boundary.
 
+  # ── Signal conditioning ────────────────────────────────────────────────────
+  # Speed is a central difference of the thorax path smoothed over this window.
+  # A raw one-frame difference turns pose jitter into hundreds of px/s of
+  # phantom velocity, which makes freeze_vel_thresh unusable. Check the
+  # speed-distribution plot: the threshold should land in the trough between
+  # the rest peak and the locomotion peak.
+  speed_smooth_window_s:     0.25
+  heading_min_speed_px_s:    5.0      # Below this, heading is undefined —
+                                      # turn rate is reported as 0 rather than
+                                      # random jitter.
+
+  # ── State debouncing ──────────────────────────────────────────────────────
+  # Without these, a state that chatters around its threshold produces
+  # hundreds of 1-2 frame "bouts" and meaningless entry counts.
+  freeze_min_duration_s:     1.0      # Discard freezing bouts shorter than this.
+  zone_min_dwell_s:          0.5      # Zone runs shorter than this merge into
+                                      # the preceding zone.
+  interaction_min_duration_s: 0.5     # Discard object-interaction bouts
+                                      # shorter than this.
+
+  # ── Reporting ─────────────────────────────────────────────────────────────
+  time_bin_min:              5.0      # Block size for time-binned summary plots.
+  px_per_mm:                 null     # Arena calibration. When set, plots also
+                                      # report distances in mm and speeds in
+                                      # mm/s. Leave null to stay in pixels.
+
 trajectory_similarity:
   downsample:              10
   sliding_window_min:      20
@@ -390,13 +433,22 @@ plot_style:
   gif_fps:                10
   gif_window_min:         5
 
+# Animal identity colours. This slot ORDER is the colour-vision-deficiency
+# safety mechanism, not decoration — it was checked with a palette validator
+# (lightness band, chroma floor, CVD separation, contrast). The previous
+# default put red beside green in slots 1-2, which roughly 8% of male readers
+# cannot tell apart. If you substitute your own hues, re-validate the ordering.
+# See src/sleap_pipeline/palette.py.
+#
+# Zones and objects are arena chrome, not measurements: neutral greys so an
+# outline can never be mistaken for an animal, or compete with a heatmap ramp.
 colours:
-  tracks:   ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4",
-             "#42d4f4","#f032e6","#bfef45","#fabed4","#469990"]
-  zones:    ["#1f77b4","#ff7f0e","#2ca02c","#d62728","#9467bd",
-             "#8c564b","#e377c2","#7f7f7f","#bcbd22","#17becf"]
-  objects:  ["#d62728","#9467bd","#8c564b","#e377c2","#17becf",
-             "#1f77b4","#ff7f0e","#2ca02c","#bcbd22","#7f7f7f"]
+  tracks:   ["#2a78d6","#eb6834","#1baf7a","#eda100",
+             "#e87ba4","#008300","#4a3aa7","#e34948"]
+  zones:    ["#8e8d88","#6b6a66","#a9a8a2","#55544f",
+             "#c0bfb9","#7d7c77","#9b9a94","#403f3b"]
+  objects:  ["#4a3aa7","#6b6a66","#8e8d88","#55544f",
+             "#a9a8a2","#7d7c77","#403f3b","#9b9a94"]
 
 
 # ── Step 9: Interactive Visualization ────────────────────────────────────────

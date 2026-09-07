@@ -141,7 +141,7 @@ DEFAULTS: dict = {
             "sparsification_mode": "OFFSET_DOMINATION",
             "sparse_upscale_spread": 0.1,
             "relaxed_maximum_radius": 0,
-            "segment_size": 200,
+            "segment_size": 1000,
             "assignment_algorithm": "hungarian",
             "outlier_threshold": 3.0,
             # Must stay disk-backed: the .dipui that `diplomat interact` needs
@@ -195,8 +195,8 @@ DEFAULTS: dict = {
                     # video; on long, sparse input those statistics degrade and
                     # this term then suppresses correct candidates. Measured on
                     # a 9948-frame video: 0.74 -> 4.14 bodies/frame with it off.
-                    "include_skeleton": False,
-                    "skeleton_weight": 0.1,
+                    "include_skeleton": True,
+                    "skeleton_weight": 0.01,
                 }],
             ],
         },
@@ -220,6 +220,13 @@ DEFAULTS: dict = {
         "interaction_vicinity_px": 50.0,
         "zone_boundary_width_px": 20.0,
         "accustomisation_sec": 0.0,
+        "speed_smooth_window_s": 0.25,
+        "heading_min_speed_px_s": 5.0,
+        "freeze_min_duration_s": 1.0,
+        "zone_min_dwell_s": 0.5,
+        "interaction_min_duration_s": 0.5,
+        "time_bin_min": 5.0,
+        "px_per_mm": None,
     },
     "trajectory_similarity": {
         "downsample": 10,
@@ -249,18 +256,24 @@ DEFAULTS: dict = {
         "gif_fps": 10,
         "gif_window_min": 5,
     },
+    # See sleap_pipeline/palette.py for how these were chosen and validated.
+    # Track slot order is colour-vision-deficiency safe; do not reorder or
+    # extend it without re-running the palette validator.
     "colours": {
         "tracks": [
-            "#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4",
-            "#42d4f4", "#f032e6", "#bfef45", "#fabed4", "#469990",
+            "#2a78d6", "#eb6834", "#1baf7a", "#eda100",
+            "#e87ba4", "#008300", "#4a3aa7", "#e34948",
         ],
+        # Zones and objects are arena chrome, not measurements: neutral greys
+        # so no outline can be mistaken for an animal's identity colour or
+        # compete with a heatmap ramp.
         "zones": [
-            "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-            "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
+            "#8e8d88", "#6b6a66", "#a9a8a2", "#55544f",
+            "#c0bfb9", "#7d7c77", "#9b9a94", "#403f3b",
         ],
         "objects": [
-            "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf",
-            "#1f77b4", "#ff7f0e", "#2ca02c", "#bcbd22", "#7f7f7f",
+            "#4a3aa7", "#6b6a66", "#8e8d88", "#55544f",
+            "#a9a8a2", "#7d7c77", "#403f3b", "#9b9a94",
         ],
     },
     # Step 7: Interactive Track Review & Correction
