@@ -220,6 +220,9 @@ def main(argv=None) -> int:
         print(f"Added canonical object: {args.canonical_add_object}")
         return 0
 
+    if args.figures:
+        return _cmd_figures(exp, args)
+
     if args.stitch_qc:
         from sleap_pipeline.stitch_qc import StitchQCReport, QC_FILENAME
         from rich.console import Console
@@ -476,6 +479,55 @@ def _cmd_open_notebook(exp, target: str) -> int:
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def _cmd_figures(exp, args) -> int:
+    """Re-render the standard figure set for the selected videos."""
+    from sleap_pipeline.config import load_with_override
+    from sleap_pipeline.plots import render_session_figures
+    from sleap_pipeline.terminal_ui import console
+
+    try:
+        videos = exp.resolve_selection(args.figures)
+    except Exception as exc:
+        print(f"Bad --figures selection '{args.figures}': {exc}",
+              file=sys.stderr)
+        return 1
+    if not videos:
+        print(f"No videos matched '{args.figures}'.", file=sys.stderr)
+        return 1
+
+    failed = []
+    for entry in videos:
+        vid_id = entry["id"]
+        vid_dir = exp.get_video_dir(vid_id)
+        if vid_dir is None or not vid_dir.exists():
+            console.print(f"[yellow]{vid_id}: directory missing[/yellow]")
+            failed.append(vid_id)
+            continue
+        cfg = load_with_override(
+            exp.shared_config_path(), exp.video_override_path(vid_id))
+        console.print(f"[cyan]{vid_id}: rendering figures...[/cyan]")
+        try:
+            written = render_session_figures(vid_dir, cfg,
+                                             make_gif=args.gif)
+        except Exception as exc:
+            console.print(f"[red]{vid_id}: {exc}[/red]")
+            failed.append(vid_id)
+            continue
+        if not written:
+            failed.append(vid_id)
+        else:
+            console.print(
+                f"  [green]{len(written)} figures[/green] -> "
+                f"{vid_dir / 'plots'}")
+
+    if failed:
+        console.print(
+            f"[yellow]No figures for: {', '.join(failed)} "
+            f"(run steps 1-5 first)[/yellow]")
+        return 3
+    return 0
 
 
 def _cmd_run_video(exp, args) -> int:
@@ -974,6 +1026,12 @@ def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
         # everything derived from them is stale.
         ctx.shortened_tracks = None
         ctx.full_tracks = None
+        # Mark it stale in the state file, not just in this process. Without
+        # this, declining the prompt below (or a failed regeneration) leaves
+        # step05 recorded as complete while full_length_tracks.h5 and the
+        # metric CSVs on disk no longer match the corrected tracks -- and
+        # nothing downstream would stop you analysing them.
+        state.invalidate_downstream(4)
         _prompt_regenerate_post_edit(ctx, state)
 
     return [f"corrected {len(updated)} chunk(s)" if changes_made
@@ -1122,6 +1180,8 @@ Experiment mode (multi-video):
   sleap-pipeline <exp> --aggregate          # rebuild aggregate CSVs + notebook
   sleap-pipeline <exp> --open-notebook vid01
   sleap-pipeline <exp> --open-notebook experiment
+  sleap-pipeline <exp> --figures all        # re-render figures for every video
+  sleap-pipeline <exp> --figures vid01      # ...or just one
 
 Utility:
   sleap-pipeline --check-deps | --init-config | --build-ext | --version
@@ -1212,6 +1272,13 @@ Utility:
                    help="Generate provenance audit report")
     p.add_argument("--stitch-qc", metavar="VID_ID",
                    help="Print saved stitching QC report for a video.")
+    p.add_argument("--figures", metavar="SELECTION",
+                   help="Re-render the standard figure set for the selected "
+                        "videos (same selection syntax as --video) without "
+                        "re-running the pipeline.")
+    p.add_argument("--gif", action="store_true",
+                   help="With --figures, also write the animated occupancy "
+                        "GIF (slow).")
 
     # Utility
     p.add_argument("--init-config", action="store_true",

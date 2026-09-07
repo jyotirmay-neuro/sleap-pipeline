@@ -260,19 +260,82 @@ class GlobalStitcher:
         br = np.where(link < LARGE, 0.0, LARGE).T
         return np.block([[link, death], [birth, br]]), LARGE
 
-    def _follow_chains(self, fragments, links, tracks):
+    def _chain_indices(self, fragments, links):
+        """Fragment chains, plus the fragments no chain reached.
+
+        Shared by :meth:`_follow_chains`, which merges their data, and
+        :meth:`stitch_plan`, which records where each frame came from instead.
+        Both must walk the links identically or the plan would describe an
+        assignment the stitcher did not make.
+        """
         targets = set(links.values())
         roots = [i for i in range(len(fragments)) if i not in targets]
-        merged = []
-        visited: set = set()
+        chains, visited = [], set()
         for root in roots:
             chain, cur = [], root
             while cur is not None and cur not in visited:
                 chain.append(cur)
                 visited.add(cur)
                 cur = links.get(cur)
-            if not chain:
-                continue
+            if chain:
+                chains.append(chain)
+        orphans = [i for i in range(len(fragments)) if i not in visited]
+        return chains, orphans
+
+    def stitch_plan(self, tracks: np.ndarray) -> np.ndarray:
+        """Where each output slot's data comes from, per frame.
+
+        Returns an ``(n_frames, max_animals)`` array holding the source track
+        id feeding each output slot, or -1 where the slot is empty. This is the
+        same assignment :meth:`stitch` applies, expressed as provenance rather
+        than copied data, so it can be replayed onto DIPLOMAT's state file --
+        letting the correction editor show the identities the analysis actually
+        uses instead of the raw per-chunk ones.
+        """
+        n_frames = tracks.shape[0]
+        plan = np.full((n_frames, self._max_animals), -1, dtype=np.int64)
+
+        fragments = self._extract_fragments(tracks)
+        if not fragments:
+            return plan
+        if not self._needs_stitching(fragments) and tracks.shape[1] <= self._max_animals:
+            # stitch() returns the input untouched here, so the plan is the
+            # identity assignment.
+            for i in range(min(tracks.shape[1], self._max_animals)):
+                plan[:, i] = i
+            return plan
+
+        aug_cost, LARGE = self._build_cost_matrix(fragments)
+        row_ind, col_ind = linear_sum_assignment(aug_cost)
+        links = {
+            r: c for r, c in zip(row_ind, col_ind)
+            if r < len(fragments) and c < len(fragments)
+            and aug_cost[r, c] < LARGE / 2
+        }
+        chains, orphans = self._chain_indices(fragments, links)
+        groups = chains + [[i] for i in orphans]
+
+        # Ordered by frames held, largest first, exactly as stitch() does.
+        def held(group):
+            mask = np.zeros(n_frames, dtype=bool)
+            for idx in group:
+                mask |= fragments[idx]["mask"]
+            return int(mask.sum())
+
+        groups.sort(key=held, reverse=True)
+
+        for slot, group in enumerate(groups[:self._max_animals]):
+            for idx in group:
+                frag = fragments[idx]
+                # Later fragments in a chain overwrite earlier ones, matching
+                # the assignment order in _follow_chains.
+                plan[frag["mask"], slot] = frag["orig_id"]
+        return plan
+
+    def _follow_chains(self, fragments, links, tracks):
+        chains, orphans = self._chain_indices(fragments, links)
+        merged = []
+        for chain in chains:
             base = {
                 "orig_id": fragments[chain[0]]["orig_id"],
                 "data": fragments[chain[0]]["data"].copy(),
@@ -284,11 +347,10 @@ class GlobalStitcher:
                 base["mask"] |= frag["mask"]
             base["count"] = int(np.sum(base["mask"]))
             merged.append(base)
-        for i in range(len(fragments)):
-            if i not in visited:
-                frag = fragments[i].copy()
-                frag["count"] = int(np.sum(frag.get("mask", np.zeros(1, bool))))
-                merged.append(frag)
+        for i in orphans:
+            frag = fragments[i].copy()
+            frag["count"] = int(np.sum(frag.get("mask", np.zeros(1, bool))))
+            merged.append(frag)
         return merged
 
     def _mean_heading(self, tracks, track_id, frame_indices):

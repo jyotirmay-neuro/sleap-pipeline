@@ -127,6 +127,9 @@ DEFAULTS: dict = {
         # Frontend (detection) settings.
         "peak_threshold": 0.1,
         "peak_slack": 1.0,
+        # Replay Step 5's fragment linking onto the .dipui so the
+        # correction editor shows the identities the metrics use.
+        "apply_stitch_identities": True,
         "refinement_kernel_size": 5,
         # Tracking settings, passed to the predictor verbatim. Stated
         # explicitly so a DIPLOMAT release cannot silently change behaviour.

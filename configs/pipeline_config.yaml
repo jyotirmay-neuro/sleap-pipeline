@@ -226,6 +226,17 @@ diplomat:
   # Half-window in heatmap cells for sub-cell peak refinement. 0 or 1 disables.
   refinement_kernel_size: 5
 
+  # Replay Step 5's fragment-linking onto the .dipui before the correction
+  # editor opens, so the animal labelled "Body 3" there is the same one the
+  # metrics call Body 3. Without this a reviewer corrects raw per-chunk
+  # identities that no downstream file uses. Only the identity assignment is
+  # replayed -- it is a per-frame permutation of body slots, so it is exact.
+  # The likelihood cutoff and interpolation are deliberately not replayed: the
+  # editor should still show occluded points (seeing why a gap exists is the
+  # main clue about what to fix), and interpolated points have no probability
+  # data to re-solve, so they are recomputed after correction instead.
+  apply_stitch_identities: true
+
   # ── Tracking ────────────────────────────────────────────────────────────────
   # Passed to the predictor verbatim. Every value is stated explicitly so a
   # future DIPLOMAT release cannot silently change results. These match

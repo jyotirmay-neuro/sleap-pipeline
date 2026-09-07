@@ -32,6 +32,11 @@ from typing import List, Optional, Tuple
 from sleap_pipeline.io_utils import (load_diplomat_csv, numpy_to_labels,
                                      save_slp)
 
+# Recorded in the .dipui once the stitch identities have been applied. Applying
+# a permutation twice scrambles the tracks, and a user can reopen the editor
+# any number of times, so this has to be idempotent.
+STITCH_APPLIED_KEY = "sleap_pipeline_stitch_applied"
+
 
 def _find_states(output_dir: Path) -> List[Path]:
     """Locate the ``.dipui`` files written by the DIPLOMAT backend."""
@@ -131,6 +136,49 @@ def _csv_for_state(state: Path) -> Optional[Path]:
     return candidate if candidate.exists() else None
 
 
+def _align_state_to_stitched_identities(state: Path, csv: Optional[Path],
+                                        cfg: dict) -> bool:
+    """Make the editor show the identities the analysis uses.
+
+    The editor reads raw per-chunk tracking, where "Body 3" is whatever slot
+    the tracker happened to use. Step 5 then links fragments and repacks them,
+    so the animal a user sees in their metrics is a different one. Correcting
+    identities that no downstream file uses is worse than not correcting them.
+
+    Fragment linking is a per-frame permutation of body slots, so it can be
+    replayed onto the state file exactly. The rest of Step 5 -- the likelihood
+    cutoff, interpolation, timeline expansion -- either should not be replayed
+    or cannot be, and is recomputed after correction instead.
+    """
+    from diplomat.predictors.sfpe.file_io import DiplomatFPEState
+
+    from sleap_pipeline.diplomat_stitch_bridge import apply_plan_to_state
+    from sleap_pipeline.stitcher import GlobalStitcher
+
+    if csv is None or not csv.exists():
+        logging.warning(f"  {state.name}: no CSV, cannot align identities")
+        return False
+
+    with open(state, "r+b") as fh:
+        with DiplomatFPEState(fh) as st:
+            if dict(st.get_metadata()).get(STITCH_APPLIED_KEY):
+                logging.info(f"  {state.name}: identities already aligned")
+                return False
+
+    tracks, node_names, track_names = load_diplomat_csv(csv)
+    n_bodies, n_parts = len(track_names), len(node_names)
+
+    plan = GlobalStitcher(node_names, cfg).stitch_plan(tracks)
+    changed = apply_plan_to_state(state, plan, n_bodies, n_parts)
+
+    with open(state, "r+b") as fh:
+        with DiplomatFPEState(fh) as st:
+            meta = dict(st.get_metadata())
+            meta[STITCH_APPLIED_KEY] = True
+            st.set_metadata(meta)
+    return changed > 0
+
+
 def run(output_dir: Path, cfg: dict) -> Tuple[bool, List[Path]]:
     """Open DIPLOMAT's correction editor for this session.
 
@@ -167,12 +215,23 @@ def run(output_dir: Path, cfg: dict) -> Tuple[bool, List[Path]]:
     # box, correcting on a desktop is the normal split), in which case the paths
     # baked into it point nowhere here.
     videos = _chunk_videos(output_dir)
+    align = bool((cfg.get("diplomat", {}) or {}).get(
+        "apply_stitch_identities", True))
     for i, state in enumerate(states):
+        csv_path = _csv_for_state(state)
         _localise_state(
             state,
             videos[i] if i < len(videos) else None,
-            _csv_for_state(state),
+            csv_path,
         )
+        if align:
+            try:
+                _align_state_to_stitched_identities(state, csv_path, cfg)
+            except Exception as exc:
+                # Better to correct raw identities than not to open at all.
+                logging.warning(
+                    f"  {state.name}: could not align identities ({exc}); "
+                    f"opening with raw per-chunk tracks")
 
     logging.info(
         f"Opening DIPLOMAT correction UI for {len(states)} chunk(s). "
