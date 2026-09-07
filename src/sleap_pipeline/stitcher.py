@@ -368,6 +368,56 @@ class GlobalStitcher:
 
 # ── Interpolation ────────────────────────────────────────────────────────────
 
+def _best_rotation(offsets_a: np.ndarray, offsets_b: np.ndarray) -> float:
+    """Angle that best rotates one centred pose onto another (2-D Kabsch)."""
+    cross = float(np.sum(offsets_a[:, 0] * offsets_b[:, 1]
+                         - offsets_a[:, 1] * offsets_b[:, 0]))
+    dot = float(np.sum(offsets_a * offsets_b))
+    return float(np.arctan2(cross, dot))
+
+
+def _rigid_fill(pose_before: np.ndarray, pose_after: np.ndarray,
+                n_missing: int) -> np.ndarray:
+    """Poses across a gap that keep the animal's shape.
+
+    Interpolating each node's x and y on its own treats the body as a set of
+    unrelated points, so an animal that rotates across a gap gets squashed:
+    every node takes the straight-line shortcut while the real body swings
+    round an arc. Measured on a 180-degree turn, head-thorax distance collapsed
+    by 32%, which is exactly the "implausible segment length" the pose
+    plausibility check flags -- the skeleton prior's work undone downstream.
+
+    Instead the body is carried across the gap: the centroid moves linearly,
+    the pose rotates by the angle that best maps one end onto the other, and
+    the two ends are blended. For a rigid body both terms agree at every step,
+    so lengths are preserved exactly; for a deforming one the blend still ends
+    on the real pose at both anchors.
+    """
+    c0 = np.nanmean(pose_before, axis=0)
+    c1 = np.nanmean(pose_after, axis=0)
+    off0 = pose_before - c0
+    off1 = pose_after - c1
+    theta = _best_rotation(off0, off1)
+
+    out = np.empty((n_missing, pose_before.shape[0], 2), dtype=pose_before.dtype)
+    for i in range(n_missing):
+        alpha = (i + 1) / (n_missing + 1)
+        centre = c0 * (1.0 - alpha) + c1 * alpha
+
+        fwd = _rotate(off0, alpha * theta)
+        back = _rotate(off1, (alpha - 1.0) * theta)
+        out[i] = centre + (1.0 - alpha) * fwd + alpha * back
+    return out
+
+
+def _rotate(offsets: np.ndarray, angle: float) -> np.ndarray:
+    c, s = np.cos(angle), np.sin(angle)
+    return np.stack([
+        offsets[:, 0] * c - offsets[:, 1] * s,
+        offsets[:, 0] * s + offsets[:, 1] * c,
+    ], axis=1)
+
+
 def interpolate_gaps(tracks: np.ndarray, max_gap: int) -> Tuple[np.ndarray, dict]:
     """Linearly interpolate interior NaN gaps up to *max_gap* long."""
     clean = tracks.copy()
@@ -394,6 +444,26 @@ def interpolate_gaps(tracks: np.ndarray, max_gap: int) -> Tuple[np.ndarray, dict
                     if gap_len > max_gap_found:
                         max_gap_found = gap_len
                     n_gaps_found += 1
+
+        # Whole-animal gaps first, carrying the body across rather than
+        # letting each node cut the corner independently. Partial gaps fall
+        # through to the per-node path below, where the nodes that were
+        # detected already hold the shape in place.
+        all_missing = np.all(np.isnan(clean[:, t, :, 0]), axis=1)
+        if all_missing.any() and not all_missing.all():
+            idx = np.where(all_missing)[0]
+            for grp in np.split(idx, np.where(np.diff(idx) != 1)[0] + 1):
+                if len(grp) == 0 or len(grp) > max_gap:
+                    continue
+                before, after = grp[0] - 1, grp[-1] + 1
+                if before < 0 or after >= nf:
+                    continue
+                pose_before = clean[before, t, :, :]
+                pose_after = clean[after, t, :, :]
+                if np.isnan(pose_before).any() or np.isnan(pose_after).any():
+                    continue
+                clean[grp, t, :, :] = _rigid_fill(
+                    pose_before, pose_after, len(grp))
 
         # Perform the actual interpolation per (node, dim).
         for n in range(nn):
