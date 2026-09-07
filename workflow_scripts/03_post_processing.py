@@ -467,7 +467,14 @@ def reconstruct_full_timeline(
         if short_idx < short_tracks.shape[0] and orig_idx < total_orig_frames:
             full[orig_idx] = short_tracks[short_idx]
 
-    # Forward-fill
+    # Interpolate BEFORE forward-filling. Filling first leaves no interior
+    # NaNs, so the interpolation below never ran and max_interp_frames was dead
+    # configuration: every gap became a held position, reading as zero velocity
+    # through the gap and then one large jump.
+    _interpolate_gaps_rigid(full, max_interp_frames)
+
+    # Forward-fill the rest: frames motion detection removed, where nothing
+    # moved by definition, plus gaps too long to interpolate.
     last_valid = np.full((n_tracks, n_nodes, 2), np.nan, dtype=np.float32)
     for f in range(total_orig_frames):
         frame = full[f]
@@ -476,8 +483,60 @@ def reconstruct_full_timeline(
         missing = np.isnan(frame[:, :, 0])
         full[f][missing] = last_valid[missing]
 
-    # Linear interpolation for small gaps
+    return full
+
+
+def _rotate_offsets(offsets, angle):
+    c, s = np.cos(angle), np.sin(angle)
+    return np.stack([offsets[:, 0] * c - offsets[:, 1] * s,
+                     offsets[:, 0] * s + offsets[:, 1] * c], axis=1)
+
+
+def _interpolate_gaps_rigid(full: np.ndarray, max_interp_frames: int) -> None:
+    """Fill short gaps in place, carrying the body rather than each node alone.
+
+    Interpolating every node's x and y independently treats an animal as a set
+    of unrelated points, so one that rotates across a gap gets squashed: each
+    node cuts the corner while the real body swings round an arc. Measured on a
+    180-degree turn, head-thorax distance shrank by a third.
+
+    Whole-animal gaps move the centroid linearly and rotate the pose by the
+    angle that best maps one anchor onto the other, blending the two ends.
+    Partial gaps fall back to per-node linear fill, where the nodes that were
+    detected already hold the shape.
+
+    Mirrors ``sleap_pipeline.stitcher.interpolate_gaps``, which is what the
+    installed pipeline uses; this script is standalone by design and does not
+    import from the package.
+    """
+    n_frames, n_tracks, n_nodes = full.shape[0], full.shape[1], full.shape[2]
+
     for t in range(n_tracks):
+        all_missing = np.all(np.isnan(full[:, t, :, 0]), axis=1)
+        if all_missing.any() and not all_missing.all():
+            idx = np.where(all_missing)[0]
+            for grp in np.split(idx, np.where(np.diff(idx) != 1)[0] + 1):
+                if len(grp) == 0 or len(grp) > max_interp_frames:
+                    continue
+                before, after = grp[0] - 1, grp[-1] + 1
+                if before < 0 or after >= n_frames:
+                    continue
+                p0, p1 = full[before, t], full[after, t]
+                if np.isnan(p0).any() or np.isnan(p1).any():
+                    continue
+
+                c0, c1 = np.nanmean(p0, axis=0), np.nanmean(p1, axis=0)
+                o0, o1 = p0 - c0, p1 - c1
+                theta = float(np.arctan2(
+                    float(np.sum(o0[:, 0] * o1[:, 1] - o0[:, 1] * o1[:, 0])),
+                    float(np.sum(o0 * o1))))
+
+                for i, f in enumerate(grp):
+                    a = (i + 1) / (len(grp) + 1)
+                    full[f, t] = (c0 * (1 - a) + c1 * a
+                                  + (1 - a) * _rotate_offsets(o0, a * theta)
+                                  + a * _rotate_offsets(o1, (a - 1) * theta))
+
         for n in range(n_nodes):
             for d in range(2):
                 col = full[:, t, n, d]
@@ -485,14 +544,11 @@ def reconstruct_full_timeline(
                 if not nans.any():
                     continue
                 runs = np.diff(np.concatenate([[0], nans.astype(int), [0]]))
-                starts = np.where(runs == 1)[0]
-                ends = np.where(runs == -1)[0]
-                for s, e in zip(starts, ends):
+                for s, e in zip(np.where(runs == 1)[0], np.where(runs == -1)[0]):
                     gap_len = e - s
-                    if gap_len <= max_interp_frames and s > 0 and e < total_orig_frames:
-                        col[s:e] = np.linspace(col[s - 1], col[e], gap_len + 2)[1:-1]
-
-    return full
+                    if gap_len <= max_interp_frames and s > 0 and e < n_frames:
+                        col[s:e] = np.linspace(col[s - 1], col[e],
+                                               gap_len + 2)[1:-1]
 
 
 def _build_short_to_orig(remaps: dict, chunk_frames: List[int]) -> dict:
@@ -720,6 +776,17 @@ def save_h5(path: Path, tracks: np.ndarray, node_names: list, track_names: list 
             f.create_dataset("track_names", data=np.array(track_names, dtype="S"))
 
 
+def load_h5(path: Path):
+    """Read tracks back, for resuming after correction."""
+    with h5py.File(path, "r") as f:
+        tracks = f["tracks"][:]
+        nodes = [n.decode() for n in f["node_names"][:]]
+        names = ([t.decode() for t in f["track_names"][:]]
+                 if "track_names" in f else
+                 [f"track_{i}" for i in range(tracks.shape[1])])
+    return tracks, nodes, names
+
+
 def _get_total_orig_frames(session_dir: Path) -> int:
     """Get total original frame count from merged video."""
     merged = session_dir / "merged_cropped.mp4"
@@ -744,6 +811,13 @@ def main():
     ap.add_argument("--config", type=Path, default=None)
     ap.add_argument("--max-animals", type=int, default=None)
     ap.add_argument("--skip-video", action="store_true")
+    ap.add_argument(
+        "--stage", choices=("quality", "expand", "all"), default="all",
+        help="quality: stitch + link, then stop on the motion-shortened "
+             "timeline so the correction editor works on the same frames. "
+             "expand: resume from stitched_shortened_tracks.h5 and produce "
+             "full-length tracks, metrics and video. all: both, for runs with "
+             "no correction step.")
     ap.add_argument("--video-source", type=Path, default=None)
     args = ap.parse_args()
 
@@ -762,6 +836,20 @@ def main():
     max_interp = cfg.get("max_interp_frames", 15)
     fps = cfg.get("fps", 30.0)
     freeze_thresh = cfg.get("freeze_threshold", 1.0)
+
+    if args.stage == "expand":
+        stitched_path = sd / "stitched_shortened_tracks.h5"
+        if not stitched_path.exists():
+            log.error(f"{stitched_path.name} not found — run --stage quality first")
+            sys.exit(1)
+        stitched, node_names, track_names = load_h5(stitched_path)
+        log.info(f"Resuming from {stitched_path.name}: shape {stitched.shape}")
+        # One "chunk" spanning the shortened timeline: the frame remap is keyed
+        # by shortened index, which is what this array already is.
+        _expand_and_report(args, sd, stitched, [stitched], node_names,
+                           track_names, max_interp, fps, freeze_thresh,
+                           skip_video)
+        return
 
     # ── Phase A: Parse DIPLOMAT output ────────────────────────────────────
     pred_dir = sd / "diplomat_predictions"
@@ -808,6 +896,28 @@ def main():
     save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names)
     log.info("  Saved: stitched_shortened_tracks.h5")
 
+    if args.stage == "quality":
+        log.info("Stage 'quality' complete — tracks are on the motion-shortened "
+                 "timeline, ready for correction. Re-run with --stage expand "
+                 "once corrections are done.")
+        return
+
+    _expand_and_report(args, sd, stitched, chunk_arrays, node_names,
+                       track_names, max_interp, fps, freeze_thresh,
+                       skip_video)
+
+
+
+def _expand_and_report(args, sd, stitched, chunk_arrays, node_names,
+                       track_names, max_interp, fps, freeze_thresh,
+                       skip_video):
+    """Expand to the original timeline, then derive metrics and video.
+
+    Split out so it can run either straight after stitching, or later
+    against corrected tracks loaded back from disk. Re-deriving the
+    shortened tracks from the chunk CSVs in that second case would throw
+    the corrections away.
+    """
     # ── Phase D: Expand to full timeline ──────────────────────────────────
     log.info("Phase D: Expanding to full-length timeline")
     remaps = load_frame_remaps(sd)

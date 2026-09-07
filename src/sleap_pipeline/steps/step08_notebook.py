@@ -1,4 +1,4 @@
-"""Step 6: Generate per-video Jupyter analysis notebook.
+"""Step 8: Generate the per-video analysis notebook and standard figures.
 
 Produces (or updates) a notebook at ``<vid_dir>/notebook.ipynb`` using the
 managed/user cell protocol from ``notebook_template``.  Managed cells are
@@ -8,7 +8,14 @@ The notebook contains:
 - Managed setup cell: loads tracks from ``.slp`` and metric CSVs
 - User-editable plot cells: trajectory, velocity, zone occupancy, inter-animal
 
-This step must run after Step 5 (metrics CSVs must exist).
+It also renders the standard figure set into ``<vid_dir>/plots/`` so a session
+can be reviewed (and a QC problem spotted) without launching Jupyter.  Figure
+failures are logged, never fatal: a notebook is still worth having if one
+figure could not be drawn.
+
+This step must run after Step 7 (metrics CSVs must exist). Step 7 was
+split out of Step 5 so manual correction sits between the algorithmic
+quality work and everything derived from it.
 """
 
 import logging
@@ -16,26 +23,36 @@ from pathlib import Path
 
 
 def run(output_dir: Path, cfg: dict, state=None,
-        exp=None, vid_id: str = "") -> Path:
-    """Generate or rebuild the per-video analysis notebook.
+        exp=None, vid_id: str = "", figures: bool = True) -> Path:
+    """Generate or rebuild the per-video analysis notebook and figures.
 
     Parameters
     ----------
     output_dir : Path
         Per-video session directory.
     cfg : dict
-        Pipeline config (unused; reserved for future cell customisation).
+        Pipeline config; drives figure style, palette and metric thresholds.
     state : PipelineState, optional
     exp : Experiment, optional
         Parent experiment. Required to call notebook_template.
     vid_id : str
         Video ID within the experiment.
+    figures : bool
+        Render the standard figure set into ``plots/``. Set False to rebuild
+        only the notebook.
 
     Returns
     -------
     Path
         Path to the notebook file.
     """
+    if figures:
+        try:
+            from sleap_pipeline.plots import render_session_figures
+            render_session_figures(output_dir, cfg)
+        except Exception as exc:
+            logging.error(f"Step 6: figure generation failed: {exc}")
+
     try:
         from sleap_pipeline.notebook_template import build_per_video_notebook
     except ImportError as exc:

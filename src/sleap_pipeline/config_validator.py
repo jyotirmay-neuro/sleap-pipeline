@@ -126,6 +126,14 @@ STEP_VALIDATIONS: Dict[int, List[ConfigRule]] = {
     ],
     7: [
         ConfigRule(
+            "labelled_video.trail_length_frames",
+            _is_positive_int,
+            "labelled_video.trail_length_frames must be a positive integer"),
+        ConfigRule(
+            "labelled_video.node_radius_px",
+            _is_positive_int,
+            "labelled_video.node_radius_px must be a positive integer"),
+        ConfigRule(
             "metrics.freeze_vel_thresh",
             _is_non_negative_number,
             "metrics.freeze_vel_thresh must be a non-negative number"),
@@ -134,22 +142,6 @@ STEP_VALIDATIONS: Dict[int, List[ConfigRule]] = {
             _is_positive_int,
             "metrics.bin_size_min must be a positive integer",
             required=False),
-    ],
-    8: [
-        ConfigRule(
-            "visualization.outlier_jump_threshold_px",
-            _is_positive_number,
-            "visualization.outlier_jump_threshold_px must be a positive number"),
-    ],
-    9: [
-        ConfigRule(
-            "labelled_video.trail_length_frames",
-            _is_positive_int,
-            "labelled_video.trail_length_frames must be a positive integer"),
-        ConfigRule(
-            "labelled_video.node_radius_px",
-            _is_positive_int,
-            "labelled_video.node_radius_px must be a positive integer"),
     ],
 }
 
@@ -161,12 +153,15 @@ STEP_CONFIG_SECTIONS: Dict[int, List[str]] = {
     2:  ["video_merge", "crop_merge", "timestamp_validation", "tracking"],
     3:  ["motion_detection"],
     4:  ["sleap_inference", "diplomat"],
+    # Algorithmic quality work on the shortened timeline.
     5:  ["tracking", "chunk_matching", "stitching", "interpolation"],
-    6:  [],
-    7:  ["metrics", "trajectory_similarity", "plot_style", "colours", "arena"],
-    8:  ["visualization", "tracking", "colours"],
-    9:  ["labelled_video", "pipeline"],
-    10: [],
+    # Manual correction reads the DIPLOMAT block (predictor settings, and
+    # whether to replay Step 5's identities onto the state file).
+    6:  ["diplomat", "tracking"],
+    # Expansion + metrics.
+    7:  ["tracking", "metrics", "trajectory_similarity", "arena",
+        "labelled_video"],
+    8:  ["visualization", "plot_style", "colours", "pipeline"],
 }
 
 

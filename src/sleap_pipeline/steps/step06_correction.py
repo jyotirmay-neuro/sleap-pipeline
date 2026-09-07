@@ -1,4 +1,4 @@
-"""Step 7: interactive track correction in DIPLOMAT's editor.
+"""Step 6: interactive track correction in DIPLOMAT's editor.
 
 Replaces the former napari correction window. DIPLOMAT's editor is used instead
 because it can **re-run tracking on a corrected fragment** — fix an identity

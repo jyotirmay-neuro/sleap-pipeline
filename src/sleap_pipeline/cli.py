@@ -20,7 +20,7 @@ Experiment setup::
 Run options::
 
     --video SEL       Video selection: all | vid01 | cond=ctrl | cond=ctrl,rep=1
-    --step N          Run only step N (1-7)
+    --step N          Run only step N (1-8)
     --from-step N     Start from step N
     --to-step N       Run through step N
     --force           Re-run steps even if complete
@@ -721,7 +721,9 @@ def _run_pipeline(state, cfg, config_mgr, main_dir, video_folder, output_dir,
                    if from_step <= s <= to_step]
 
     # Steps that are never auto-marked complete (multi-session review)
-    _never_auto_complete = {8}
+    # Correction is a review session; it stays re-openable rather than
+    # being marked complete after one visit.
+    _never_auto_complete = {6}
 
     for step_num in valid_steps:
         step_name = STEP_NUM_TO_NAME[step_num]
@@ -997,26 +999,26 @@ def _step05(ctx: _PipelineContext, state: PipelineState, **kw):
             "metrics_*.csv"]
 
 
-def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
+def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
     """Generate per-video notebook."""
-    from sleap_pipeline.steps import step06_notebook
+    from sleap_pipeline.steps import step08_notebook
     exp = getattr(ctx, "exp", None)
     vid_id = getattr(ctx, "vid_id", "")
-    nb = step06_notebook.run(ctx.output_dir, ctx.cfg, state=state,
+    nb = step08_notebook.run(ctx.output_dir, ctx.cfg, state=state,
                              exp=exp, vid_id=vid_id)
     return [str(nb)]
 
 
-def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
+def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
     """Interactive track correction in DIPLOMAT's editor.
 
     Opens the tracking run's .dipui state, so corrections can be re-tracked
     rather than hand-fixed frame by frame. Requires Step 4 to have run with
     the DIPLOMAT backend.
     """
-    from sleap_pipeline.steps import step07_correction
+    from sleap_pipeline.steps import step06_correction
 
-    changes_made, updated = step07_correction.run(
+    changes_made, updated = step06_correction.run(
         output_dir=ctx.output_dir,
         cfg=ctx.cfg,
     )
@@ -1031,7 +1033,7 @@ def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
         # step05 recorded as complete while full_length_tracks.h5 and the
         # metric CSVs on disk no longer match the corrected tracks -- and
         # nothing downstream would stop you analysing them.
-        state.invalidate_downstream(4)
+        state.invalidate_downstream(6)
         _prompt_regenerate_post_edit(ctx, state)
 
     return [f"corrected {len(updated)} chunk(s)" if changes_made
@@ -1072,9 +1074,23 @@ def _prompt_regenerate_post_edit(ctx: _PipelineContext, state: PipelineState):
 
 
 # Register step functions
+def _step07(ctx: _PipelineContext, state: PipelineState, **kw):
+    """Expand corrected tracks to the original timeline, then derive metrics.
+
+    Split from Step 5 so correction sits between the algorithmic quality work
+    and everything computed from it. Running before correction produced metric
+    CSVs describing tracks nobody had fixed yet.
+    """
+    from sleap_pipeline.steps import step07_expand_metrics
+
+    step07_expand_metrics.run(ctx.output_dir, ctx.cfg, state=state)
+    ctx.full_tracks = None
+    return ["expanded to full timeline + metrics"]
+
+
 STEP_FUNCS = {
     1: _step01, 2: _step02, 3: _step03, 4: _step04,
-    5: _step05, 6: _step06, 7: _step07,
+    5: _step05, 6: _step06, 7: _step07, 8: _step08,
 }
 
 

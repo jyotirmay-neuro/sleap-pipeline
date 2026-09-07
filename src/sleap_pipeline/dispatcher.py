@@ -46,7 +46,7 @@ SLEAP_STEP_NAME = "step04_sleap_inference"
 HEARTBEAT_INTERVAL = 10
 
 # Steps that require interactive napari GUI — skipped by dispatcher
-INTERACTIVE_STEPS = {"step01_roi_selection", "step07_correction"}
+INTERACTIVE_STEPS = {"step01_roi_selection", "step06_correction"}
 
 
 @dataclass
@@ -274,7 +274,7 @@ def _invoke_step(step_name: str, vid_id: str, vid_dir: Path,
     elif step_name == "step03_motion_detect":
         merged = vid_dir / "videos" / "merged_cropped.mp4"
         step_mod.run(merged_video=merged, **common)
-    elif step_name == "step06_notebook":
+    elif step_name == "step08_notebook":
         step_mod.run(exp=exp, vid_id=vid_id, **common)
     else:
         # Generic self-contained steps (04, 05, 07)

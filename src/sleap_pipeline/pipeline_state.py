@@ -20,10 +20,23 @@ STEP_NAMES: List[str] = [
     "step02_merge_crop",
     "step03_motion_detect",
     "step04_sleap_inference",
-    "step05_stitch_merge",   # stitch + reconstruct + metrics CSVs
-    "step06_notebook",       # per-video Jupyter notebook
-    "step07_visualization",  # napari interactive correction
+    # Algorithmic quality work, left on the motion-shortened timeline.
+    "step05_stitch_merge",      # stitch fragments + interpolate short gaps
+    # Manual work, on that same timeline, so the reviewer sees the frames and
+    # identities the data actually has.
+    "step06_correction",        # DIPLOMAT interactive correction + re-tracking
+    # Everything derived, once the tracks are as good as they will get.
+    "step07_expand_metrics",    # expand to original timeline + metric CSVs
+    "step08_notebook",          # per-video Jupyter notebook
 ]
+
+# Steps renamed when correction moved between the quality work and the
+# expansion. Old pipeline_state.json files are keyed by name, so they are
+# remapped on load rather than being silently treated as never-run.
+_RENAMED_STEPS = {
+    "step07_correction": "step06_correction",
+    "step06_notebook": "step08_notebook",
+}
 
 # Map step number -> step name
 STEP_NUM_TO_NAME: Dict[int, str] = {
@@ -31,7 +44,7 @@ STEP_NUM_TO_NAME: Dict[int, str] = {
 }
 
 # Valid step numbers (for iteration)
-VALID_STEP_NUMS: List[int] = list(range(1, 8))
+VALID_STEP_NUMS: List[int] = list(range(1, len(STEP_NAMES) + 1))
 
 VALID_STATUSES = {"pending", "running", "complete", "failed", "skipped"}
 
@@ -57,6 +70,7 @@ class PipelineState:
         if self.state_path.exists():
             with open(self.state_path) as fh:
                 self._data = json.load(fh)
+            self._migrate_renamed_steps()
             # Recover any steps left in "running" state (crash detection)
             for name, info in self._data.get("steps", {}).items():
                 if info.get("status") == "running":
@@ -80,6 +94,25 @@ class PipelineState:
             if self._video_id:
                 self._data["video_id"] = self._video_id
             self._save()
+
+    def _migrate_renamed_steps(self) -> None:
+        """Carry recorded status across the step renames.
+
+        State files key steps by name, so a rename would otherwise read as
+        "never run" and silently offer to redo completed work. Any step missing
+        after the remap is added as pending, which is what a genuinely new step
+        should be.
+        """
+        steps = self._data.setdefault("steps", {})
+        for old_name, new_name in _RENAMED_STEPS.items():
+            if old_name in steps and new_name not in steps:
+                steps[new_name] = steps.pop(old_name)
+                logging.info(f"Pipeline state: '{old_name}' -> '{new_name}'")
+            else:
+                steps.pop(old_name, None)
+
+        for name in STEP_NAMES:
+            steps.setdefault(name, {"status": "pending"})
 
     def _save(self) -> None:
         self.session_dir.mkdir(parents=True, exist_ok=True)

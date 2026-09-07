@@ -1,23 +1,19 @@
-"""Step 5: Stitch chunks → reconstruct full-length tracks → compute metrics.
+"""Step 5: Stitch chunks and interpolate gaps, on the shortened timeline.
 
-Three-phase step (previously three separate steps 5, 6, 7):
+Phase A of what used to be a three-phase step. It stitches ``.predictions.slp``
+chunks, harmonises track IDs at boundaries, links fragments globally and
+interpolates short gaps, saving ``data/stitched_shortened_tracks.slp``.
 
-Phase A — Stitch
-    Load ``.predictions.slp`` chunks, harmonise track IDs at boundaries,
-    run global stitching + gap interpolation.  Saves
-    ``data/stitched_shortened_tracks.slp``.
+It stops there, on the motion-shortened timeline. Expansion to the original
+timeline and the metric CSVs are Step 7, with manual correction (Step 6) in
+between: the correction editor works on the shortened timeline, so leaving the
+tracks there means a reviewer sees the same frames and identities the data has.
+Running the expansion first also produced metric CSVs describing tracks nobody
+had corrected yet.
 
-Phase B — Reconstruct
-    Map stitched shortened tracks back to the original video frame indices
-    using the FrameRemap from Step 3.  Forward-fill removed frames so every
-    original frame has a position estimate.  Apply additional gap-fill to
-    handle SLEAP non-detections (Subproject A: continuous-time plot support).
-    Saves ``data/full_length_tracks.slp``.
-
-Phase C — Metrics
-    Run MetricsCalculator on the full-length tracks and write metric CSVs.
-    No static plots are generated here — all visualisation lives in the
-    notebook (Step 6).
+Phases B and C still live in this module, as ``_reconstruct`` and
+``_compute_metrics``, because they are written against its helpers; Step 7
+imports them rather than keeping a copy that could drift.
 """
 
 import json
@@ -240,7 +236,17 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
     analysis_config.setdefault("fps", fps)
 
     crop = analysis_config.get("crop_region")
-    transform = CoordTransform(crop) if crop else None
+    img = analysis_config.get("image_size", {})
+    if crop:
+        # CoordTransform's first positional argument is ``no_crop``, not the
+        # crop dict; passing the dict made every transform a no-op with zero
+        # display dimensions.
+        transform = CoordTransform.from_crop_region(
+            crop, int(img.get("width", 0)), int(img.get("height", 0)))
+    else:
+        transform = CoordTransform(
+            no_crop=True, img_w=int(img.get("width", 0)),
+            img_h=int(img.get("height", 0)))
 
     logging.info(
         f"Phase C: computing metrics "
@@ -270,7 +276,7 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
 # ── Public entry point ────────────────────────────────────────────────────────
 
 def run(output_dir: Path, cfg: dict, state=None) -> None:
-    """Stitch, reconstruct, and compute metrics for one video session.
+    """Stitch chunks and interpolate gaps for one video session.
 
     All inputs are discovered from *output_dir*:
     - ``sleap_predictions/*.predictions.slp`` — chunk predictions
@@ -279,10 +285,11 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
 
     Outputs written to ``data/``:
     - ``stitched_shortened_tracks.slp``
-    - ``full_length_tracks.slp``
-    - ``metrics_perframe.csv``, ``metrics_rolling.csv``,
-      ``metrics_cumulative.csv``, ``session_summary.csv``,
-      ``interanimal_metrics.csv``, ``zone_transitions.csv``
+    - ``stitch_qc.json``
+
+    Expansion to the original timeline and the metric CSVs are Step 7, so that
+    correction can happen in between on the same timeline this step leaves the
+    tracks on.
     """
     # Phase A — stitch chunks
     shortened_tracks, node_names, skeleton, merge_stats, stitch_stats, interp_stats = _stitch(output_dir, cfg)
@@ -302,14 +309,9 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     save_slp(labels_short, slp_short)
     logging.info(f"Phase A complete -> {slp_short.name}")
 
-    # Phase B — reconstruct + gap-fill
-    full_tracks = _reconstruct(
-        shortened_tracks, output_dir, cfg,
-        node_names, skeleton, track_names, video_path)
-    logging.info("Phase B complete -> full_length_tracks.slp")
-
-    # Phase C — metrics CSVs
-    _compute_metrics(full_tracks, node_names, output_dir, cfg)
+    # Expansion to the original timeline and the metric CSVs are Step 7. They
+    # are deliberately not run here: manual correction happens in between, and
+    # everything derived before it describes tracks nobody has fixed yet.
 
     # Build and save Stitch QC Report
     from sleap_pipeline.stitch_qc import StitchQCReport
@@ -321,7 +323,7 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
             stitch_stats=stitch_stats,
             interp_stats=interp_stats,
             tracks_before_interp=shortened_tracks,
-            tracks_final=full_tracks,
+            tracks_final=shortened_tracks,
         )
         qc.save(output_dir / "data" / "stitch_qc.json")
         from rich.console import Console
@@ -329,7 +331,8 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     except Exception as exc:
         logging.warning(f"Stitch QC report failed (non-fatal): {exc}", exc_info=True)
 
-    logging.info("Step 5 complete: stitch + reconstruct + metrics done")
+    logging.info("Step 5 complete: stitched + interpolated "
+                 "(still on the motion-shortened timeline)")
 
 
 def _find_video(output_dir: Path) -> Optional[Path]:
