@@ -2,6 +2,11 @@
 # ====================
 # Configuration for workflow scripts (00 to 03).
 # Place next to the scripts, in your session_dir, or in cwd.
+#
+# Set up for the 5-node sleap_invert models (c1..c5, head to cercal) and the
+# recording_rl rig: 2560x1440 at 20 fps, WYZE camera.
+# The 3-node trial4 setup used for 11214 is kept as
+# workflow_config.trial4_3node.yaml; pass it with --config to re-run that data.
 
 # =============================================================================
 # 1. MODEL PATHS (SLEAP v2 PyTorch checkpoints)
@@ -9,8 +14,14 @@
 # Directories containing the trained SLEAP-NN (PyTorch) models. Passed straight
 # to DIPLOMAT, which loads the checkpoints natively -- no conversion step.
 # Each must have: best.ckpt + training_config.yaml
-centroid_model: "/home/jyotirmay/Documents/cockroach_in_sleap/models/centroid/trial4"
-instance_model: "/home/jyotirmay/Documents/cockroach_in_sleap/models/centered_instance/trial4"
+#
+# Both were trained with run_name trial2, so the second run (the centered
+# instance model) was auto-suffixed -1. DIPLOMAT reads sigma, input scale, crop
+# size and grayscale handling from each model's own training_config.yaml.
+#   centroid           trial2    anchor c3, sigma 8.0, input scale 0.5
+#   centered instance  trial2-1  anchor c3, sigma 1.5, crop 144, grayscale
+centroid_model: "/home/jyotirmay/Documents/sleap_invert/models/trial2"
+instance_model: "/home/jyotirmay/Documents/sleap_invert/models/trial2-1"
 
 # Output suffix appended to each vid_folder name for the analysed output.
 output_suffix: "_analysed"
@@ -20,7 +31,17 @@ video_extensions: ["mp4", "avi", "mov", "mkv"]
 # =============================================================================
 # 2. EXPERIMENTAL SUBJECTS & ARENA
 # =============================================================================
-n_animals: 6
+# Taken from the training labels, which have at most 5 animals in a frame.
+# CHECK THIS against your recordings: it caps the tracks DIPLOMAT will output
+# (diplomat.num_outputs) and the tracks post-processing packs fragments into
+# (max_animals). Keep all three equal.
+n_animals: 5
+
+# The body part that stands for "where the animal is" in post-processing:
+# fragment linking, trails in the labelled video, and velocity/freezing.
+# c3 is mid-body and is what both models were trained to anchor on. If unset,
+# 03_post_processing.py takes the anchor_part from the model configs instead.
+anchor_node: c3
 
 # Arena crop rectangle [x, y, w, h] in original uncropped frame pixels.
 # Only used when skip_gui is true; otherwise it is drawn in the GUI.
@@ -53,8 +74,8 @@ batch_size: 4
 
 # DIPLOMAT-specific settings
 diplomat:
-  # Number of animals (overrides n_animals for diplomat call)
-  num_outputs: 6
+  # Number of animals (n_animals above takes precedence in 02_diplomat_track.py)
+  num_outputs: 5
   # Predictor plugin (DIPLOMAT class name). SegmentedFramePassEngine = the
   # multi-animal Viterbi tracker. ArgMax = simple per-frame max (fast, no
   # tracking). Legacy lower-case 'segmented_frame_passes' auto-mapped.
@@ -69,9 +90,8 @@ diplomat:
   # models, as opposed to predictor_settings below which govern tracking.
 
   # Confidence a centroid peak needs before a crop is taken for it. Lower
-  # finds more animals but also more spurious ones. The centroid model
-  # currently finds ~4.9 of 6 animals per frame, so this is the first knob to
-  # try if animals are missing. Set null to fall back to DIPLOMAT's default.
+  # finds more animals but also more spurious ones; the first knob to try if
+  # animals are missing. Set null to fall back to DIPLOMAT's default.
   peak_threshold: 0.1
 
   # Half-window, in heatmap cells, for sub-cell peak refinement. 0 or 1
@@ -82,18 +102,24 @@ diplomat:
   # ─────────────────────────────────────────────────────────────────────────
   # Predictor settings — the tracking algorithm itself.
   #
-  # Measured 2026-09-02 on 11214 (9948-frame motion-shortened video).
+  # TUNED ON THE 3-NODE MODEL, NOT YET ON THIS ONE. The numbers quoted below
+  # come from 11214 with the trial4 head/thorax/cercal models and 6 animals.
+  # They are the best starting point available, but the skeleton prior in
+  # particular behaves differently with five nodes (see skeleton_weight).
+  # diagnostics/skeleton_sweep.py re-tunes it for whatever models are set
+  # above.
   # ─────────────────────────────────────────────────────────────────────────
   predictor_settings:
 
     # Every value below is stated explicitly rather than left to DIPLOMAT's
     # defaults, so a future DIPLOMAT release cannot silently change how this
-    # pipeline behaves. All of them match DIPLOMAT 0.4.x defaults EXCEPT
-    # `include_skeleton`, which is called out where it appears.
+    # pipeline behaves. `skeleton_weight` differs from the DIPLOMAT default and
+    # is called out where it appears.
     #
     # To retune, edit here — the step scripts pass this block through verbatim,
     # they do not second-guess it. `diplomat predictors list_settings
-    # SegmentedFramePassEngine` prints the authoritative list.
+    # SegmentedFramePassEngine` prints the authoritative list, and
+    # diagnostics/validate_config.py checks this file against it.
     #
     # Note: `dipui_file` is deliberately absent. 02_diplomat_track.py sets it
     # per video so the correction-UI state lands on a predictable path.
@@ -102,9 +128,19 @@ diplomat:
     # Cells below this probability are dropped before Viterbi sees them.
     threshold: 0.001
     # Hard cap on cells kept per body part per frame, after thresholding.
-    # Measured: 50 loses 1-3 animals per frame on our data, 500 recovers most,
-    # 2000 recovers all. null = no cap.
-    max_cells_per_frame: 100
+    # THE dominant quality knob on 11214. A frame can only seed a Viterbi
+    # segment if every animal is detected in it (FixFrame scores it -inf
+    # otherwise), and this cap is what starves that condition. Measured over a
+    # 4000-frame clip of 11214, 6 animals, 3-node model:
+    #     cap   slot coverage   frames with all 6   fragments   runtime
+    #     100         0.501             0.034            99      2212 s
+    #     500         0.762             0.488            64      1004 s
+    #    2000         0.836             0.610            63     14703 s
+    # 500 gives 14x more usable seed frames than 100 AND runs faster than it.
+    # 2000 buys another 12 points of all-6 for 14.6x the runtime. null = no cap.
+    # The cap is per body part, so five parts cost more time per frame than
+    # three did at the same cap.
+    max_cells_per_frame: 500
     # How offsets are applied when sparsifying. IGNORE_OFFSETS, OFFSET_DOMINATION,
     # OFFSET_COMBINATION, OFFSET_SUMMATION or UPSCALE.
     sparsification_mode: OFFSET_DOMINATION
@@ -114,9 +150,11 @@ diplomat:
     relaxed_maximum_radius: 0
 
     # ── Segmentation and assignment ─────────────────────────────────────────
-    # Frames per segment for the segmented passes. Measured to have no effect
-    # on output quality here (1500 vs 200 gave 1.50 vs 1.52 bodies/frame).
-    segment_size: 200
+    # Frames per segment for the segmented passes. It interacts with the
+    # skeleton prior: in the 2x2x2 factorial, seg 1000 with the skeleton on
+    # gave the fewest identity fragments (56 at cap 500, 43 at cap 2000),
+    # while seg 200 gave more complete frames but more breaks.
+    segment_size: 1000
     # 'hungarian' is optimal, 'greedy' is faster and may swap identities.
     assignment_algorithm: hungarian
     # z-score above which a pose counts as an outlier in the skeletal distance
@@ -165,9 +203,10 @@ diplomat:
 
       - - CreateSkeleton
         - # Learns skeletal distance distributions across the whole video.
-          # Kept in the pass list so the skeleton is still built and available;
-          # MITViterbi below is what decides whether to *use* it.
-          # Set linked_parts: false to disable this pass outright.
+          # linked_parts null = use the skeleton stored with the models, which
+          # here is the chain c1-c2, c2-c3, c3-c4, c4-c5. Listing extra pairs
+          # (e.g. [[c1, c5]]) would add non-adjacent constraints; false
+          # disables the pass outright.
           linked_parts: null
           part_weights: null
           bin_size: 2
@@ -198,28 +237,28 @@ diplomat:
           # How much less likely an occluded transition is than an in-frame one.
           occluded_transition_probability: 0.5
 
-          # ── THE ONE DELIBERATE DEVIATION FROM DIPLOMAT DEFAULTS ──
-          # Default is true. We set false by measurement.
+          # ── Skeleton prior ──
+          # On, at a much lower weight than DIPLOMAT's default of 0.1.
           #
-          # CreateSkeleton learns skeletal distances over the WHOLE video. On
-          # long, sparse input those statistics degrade, this term then
-          # suppresses correct candidates, and the bad skeleton also poisons
-          # fix-frame selection, dropping segments into a degraded sequential
-          # fallback. The effect is catastrophic and scales with video length:
-          # identical frames scored 3.72 bodies/frame inside a 2000-frame run
-          # but 0.00 inside a 9948-frame run. Turning it off at full length
-          # took 0.74 -> 4.14 bodies/frame, coverage 0.079 -> 0.389.
+          # Judged on coverage alone the prior looked harmful; judged on pose
+          # shape as well it won in every pair of the factorial. Without it, 25%
+          # of segment lengths were implausible and 11% of bodies folded; at
+          # 0.01 that fell to 3% and 0.3%, and usable coverage (coverage
+          # discounted by implausible frames) was higher too. 0.05 cost too
+          # much coverage. Heavier weights on long videos were catastrophic in
+          # earlier runs, because the whole-video skeleton statistics then
+          # suppress correct candidates.
           #
-          # If you re-enable it, prefer easing skeleton_weight up from a small
-          # value (0.01-0.05) over flipping straight back to true, and re-check
-          # with diagnostics/cmp_bodies.py at your real video length.
-          include_skeleton: false
-          # Weight of skeletal transitions. Ignored while include_skeleton is
-          # false. DIPLOMAT's default is 0.1.
-          skeleton_weight: 0.1
+          # 0.01 is the best measured value FOR THE 3-NODE MODEL. With five
+          # nodes the prior sums over four edges instead of two, so the same
+          # weight leans on it harder. Run diagnostics/skeleton_sweep.py on a
+          # clip of your data before a long batch, and compare fragments and
+          # frac_folded between weights.
+          include_skeleton: true
+          skeleton_weight: 0.01
 
 # =============================================================================
-# 4. PRE-PROCESSING (01_pre_sleap.py — same as before)
+# 4. PRE-PROCESSING (01_prep_data.py)
 # =============================================================================
 threshold: 10       # pixel-difference threshold for motion detection
 min_area: 100       # minimum contour area (px²) to count as motion
@@ -261,17 +300,33 @@ ocr_every: 1
 # =============================================================================
 # 5. POST-PROCESSING
 # =============================================================================
-fps: 15.0
-freeze_threshold: 1.0  # velocity below this (px/s) counts as freezing
+# Fallback only. 03_post_processing.py uses the rate step 01 measured from the
+# video (analysis_config.json) and falls back to this when that is missing.
+fps: 20.0
 
-# Stitching parameters (for multi-chunk reassembly)
-max_animals: 6
-max_link_dist: 150.0
-max_stitch_gap: 30
-stitch_dist_thresh: 200.0
-heading_weight: 0.3
-no_link_cost: 300.0
-max_interp_frames: 15
+# Pixel and frame values below were scaled from the 11214 settings, not tuned
+# on this rig. Animals here measure ~61 px from c1 to c5 against ~36 px from
+# head to cercal on 11214 (x1.7), and the rate is 20 fps against 15 (x4/3
+# frames for the same time).
+
+# Velocity below this (px/s) counts as freezing. 1.0 on 11214, x1.7.
+freeze_threshold: 1.7
+
+max_animals: 5            # keep equal to n_animals
+# Max px to match tracks across a chunk boundary (one frame apart). Unused
+# while chunk_frames is 0. 150 on 11214, x1.7 for size, x3/4 per frame.
+max_link_dist: 190.0
+# Largest gap, in frames, fragment linking will bridge. 30 frames at 15 fps
+# was 2 s; 40 at 20 fps keeps it 2 s.
+max_stitch_gap: 40
+# Max px between a fragment's end and the next one's start. 200 on 11214, x1.7.
+stitch_dist_thresh: 340.0
+heading_weight: 0.3       # dimensionless, scaled by stitch_dist_thresh inside
+# Cost of leaving a fragment unlinked, in the same px units as a link. Must
+# stay above typical link distances. 300 on 11214, x1.7.
+no_link_cost: 510.0
+# Longest gap filled by interpolation. 15 frames at 15 fps was 1 s.
+max_interp_frames: 20
 
 # Labelled video rendering
 # true = skip rendering labelled_video.mp4 in step 03. Rendering is the slowest
@@ -280,7 +335,7 @@ max_interp_frames: 15
 skip_labelled_video: false
 
 labelled_video:
-  trail_length_frames: 60
+  trail_length_frames: 80   # 4 s at 20 fps
   node_radius_px: 3
   edge_width_px: 1
   node_alpha: 180
@@ -299,4 +354,3 @@ colours:
     - "#00FFFF"
     - "#FF8000"
     - "#8000FF"
-

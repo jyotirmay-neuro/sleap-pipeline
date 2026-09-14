@@ -8,7 +8,7 @@ Post-tracking: parse DIPLOMAT output → link fragments → expand to full timel
 Phases
 ------
 Phase A — Parse DIPLOMAT CSV output into (frames, animals, nodes, 2) arrays
-Phase B — Stitch chunks (Hungarian assignment on thorax at boundaries).
+Phase B — Stitch chunks (Hungarian assignment on the anchor node at boundaries).
           Normally a no-op: step 01 emits a single motion-shortened video by
           default, so there are no boundaries to stitch. Only does real work if
           chunk_frames > 0.
@@ -20,6 +20,11 @@ Note on interpreting the output: Phase D holds and interpolates values across
 the frames that motion-shortening removed, so full_length_tracks.h5 reports a
 *higher* non-NaN fraction than its own input. Judge tracking quality on
 stitched_shortened_tracks.h5, not on the expanded file.
+
+Anchor node: linking, trails and velocity reduce each animal to one part. It is
+``anchor_node`` from the config if set, else the anchor_part the models were
+trained around (thorax on the 3-node model, c3 on the 5-node one). See
+``resolve_anchor``.
 
 Output
 ------
@@ -75,7 +80,11 @@ except ImportError:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _load_config(config_path: Optional[Path] = None) -> dict:
-    for p in [config_path, Path("workflow_config.yaml")]:
+    # Same search as 02_diplomat_track.py. Without the script directory, running
+    # from anywhere else loaded no config at all, silently: default animal
+    # count, default fps, and no model paths to take the anchor from.
+    for p in [config_path, Path("workflow_config.yaml"),
+              Path(__file__).parent / "workflow_config.yaml"]:
         if p and p.exists():
             with open(p) as f:
                 return yaml.safe_load(f) or {}
@@ -161,14 +170,72 @@ def parse_diplomat_csv(csv_path: Path) -> Tuple[np.ndarray, list, list]:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Phase B: Chunk stitching (Hungarian on thorax at boundaries)
+# Anchor node: the one part that stands for where an animal is
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _node_idx(node_names: list, name: str, fallback: int = 0) -> int:
+def _model_anchor_part(model_dir) -> Optional[str]:
+    """The anchor_part a sleap-nn model was trained around, if it recorded one."""
+    if not model_dir:
+        return None
     try:
-        return node_names.index(name)
-    except ValueError:
-        return fallback
+        with open(Path(model_dir) / "training_config.yaml") as f:
+            tree = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return None
+
+    # Nested under head_configs.<head type>.confmaps, which differs between the
+    # centroid and centered-instance models, so search rather than index.
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("anchor_part"):
+                return str(node["anchor_part"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return None
+
+
+def resolve_anchor(node_names: list, cfg: dict) -> int:
+    """Index of the node used for linking, trails and velocity.
+
+    This used to be a lookup of the name "thorax" that fell back to node 0
+    without a word. On a c1..c5 model that is c1: the least reliably detected
+    part, and the one that swings furthest when the animal turns its head, so
+    every link cost, trail and velocity would have followed the wrong point.
+
+    Tried in order: ``anchor_node`` in the config; the ``anchor_part`` the
+    instance or centroid model was trained around, which is the point the
+    models themselves treat as the body centre; the legacy "thorax"; and the
+    middle of the chain. Anything past the first choice is logged.
+    """
+    candidates = []
+    if cfg.get("anchor_node"):
+        candidates.append((str(cfg["anchor_node"]), "anchor_node in config"))
+    for key in ("instance_model", "centroid_model"):
+        part = _model_anchor_part(cfg.get(key))
+        if part:
+            candidates.append((part, f"anchor_part of {key}"))
+    candidates.append(("thorax", "legacy default"))
+
+    for name, source in candidates:
+        if name in node_names:
+            log.info(f"Anchor node: {name} ({source})")
+            return node_names.index(name)
+        if source != "legacy default":
+            log.warning(f"Anchor '{name}' from {source} is not one of the "
+                        f"tracked nodes {node_names}")
+
+    mid = len(node_names) // 2
+    log.warning(f"No anchor node resolved; using the middle of the chain, "
+                f"'{node_names[mid]}'. Set anchor_node in workflow_config.yaml.")
+    return mid
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase B: Chunk stitching (Hungarian on the anchor node at boundaries)
+# ══════════════════════════════════════════════════════════════════════════════
 
 
 def stitch_chunks(
@@ -176,7 +243,7 @@ def stitch_chunks(
     node_names: list,
     max_animals: int = 8,
     max_link_dist: float = 150.0,
-    thorax_name: str = "thorax",
+    anchor_idx: Optional[int] = None,
 ) -> np.ndarray:
     """Merge chunk arrays, harmonising track IDs via Hungarian at boundaries.
 
@@ -186,6 +253,7 @@ def stitch_chunks(
     node_names : body-part names (shared across chunks)
     max_animals : hard cap on output tracks
     max_link_dist : px, max distance to accept a boundary match
+    anchor_idx : node matched across boundaries; resolved if None
 
     Returns
     -------
@@ -194,7 +262,7 @@ def stitch_chunks(
     if not chunk_arrays:
         raise ValueError("No chunks to stitch")
 
-    ti = _node_idx(node_names, thorax_name)
+    ti = anchor_idx if anchor_idx is not None else resolve_anchor(node_names, {})
 
     # Start with first chunk
     merged_chunks = [chunk_arrays[0]]
@@ -203,7 +271,7 @@ def stitch_chunks(
         prev = merged_chunks[-1]
         curr = chunk_arrays[i]
 
-        # Last frame of prev, first frame of curr — thorax positions
+        # Last frame of prev, first frame of curr — anchor positions
         prev_pos = prev[-1, :, ti, :]  # (n_tracks_prev, 2)
         curr_pos = curr[0, :, ti, :]   # (n_tracks_curr, 2)
 
@@ -577,8 +645,9 @@ def render_labelled_video(
     node_names: list,
     cfg: dict,
     crop_rect: Optional[Tuple[int, int, int, int]] = None,
+    anchor_idx: Optional[int] = None,
 ) -> None:
-    """Render skeleton overlays with fading trails.
+    """Render skeleton overlays with fading trails (trails follow the anchor).
 
     Single-overlay-buffer approach: all trails drawn to one buffer,
     blended once per frame. FFmpeg pipe for clean H.264.
@@ -594,7 +663,7 @@ def render_labelled_video(
     trail_amin = int(lc.get("trail_alpha_min", 10))
     arena_crop = bool(lc.get("arena_crop", True)) and crop_rect is not None
 
-    ti = _node_idx(node_names, "thorax")
+    ti = anchor_idx if anchor_idx is not None else resolve_anchor(node_names, cfg)
     n_tracks = tracks.shape[1]
 
     def _bgr(t):
@@ -663,9 +732,9 @@ def render_labelled_video(
 
         for t in range(n_tracks):
             col = _bgr(t)
-            thorax = tracks[f, t, ti, :]
-            if not np.isnan(thorax[0]):
-                trails[t].append(tuple(thorax.astype(int)))
+            anchor = tracks[f, t, ti, :]
+            if not np.isnan(anchor[0]):
+                trails[t].append(tuple(anchor.astype(int)))
 
             # Draw trail segments with fading alpha
             trail = list(trails[t])
@@ -732,9 +801,10 @@ def compute_basic_metrics(
     node_names: list,
     fps: float,
     freeze_thresh: float = 1.0,
+    anchor_idx: Optional[int] = None,
 ) -> pd.DataFrame:
-    """Compute per-frame velocity + freezing metrics."""
-    ti = _node_idx(node_names, "thorax")
+    """Compute per-frame anchor position, velocity and freezing."""
+    ti = anchor_idx if anchor_idx is not None else resolve_anchor(node_names, {})
     n_frames, n_tracks = tracks.shape[:2]
     rows = []
 
@@ -801,6 +871,28 @@ def _get_total_orig_frames(session_dir: Path) -> int:
     return n
 
 
+def _resolve_fps(session_dir: Path, cfg: dict) -> float:
+    """Frame rate for time-based metrics: the video's own, then the config's.
+
+    Step 01 probes the merged video and records the rate in
+    analysis_config.json. Preferring that keeps one config usable across rigs
+    that record at different rates (15 fps on 11214, 20 on recording_rl); a
+    wrong rate scales every velocity and freezing call by the ratio.
+    """
+    ac_path = session_dir / "analysis_config.json"
+    if ac_path.exists():
+        try:
+            fps = float(json.loads(ac_path.read_text()).get("fps") or 0)
+        except (ValueError, TypeError, AttributeError):
+            fps = 0.0
+        if fps > 0:
+            log.info(f"FPS: {fps:.3f} (from analysis_config.json)")
+            return fps
+    fps = float(cfg.get("fps", 30.0))
+    log.info(f"FPS: {fps:.3f} (config fallback; no analysis_config.json fps)")
+    return fps
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Main
 # ══════════════════════════════════════════════════════════════════════════════
@@ -834,7 +926,7 @@ def main():
     heading_weight = cfg.get("heading_weight", 0.3)
     no_link_cost = cfg.get("no_link_cost", 300.0)
     max_interp = cfg.get("max_interp_frames", 15)
-    fps = cfg.get("fps", 30.0)
+    fps = _resolve_fps(sd, cfg)
     freeze_thresh = cfg.get("freeze_threshold", 1.0)
 
     if args.stage == "expand":
@@ -844,11 +936,12 @@ def main():
             sys.exit(1)
         stitched, node_names, track_names = load_h5(stitched_path)
         log.info(f"Resuming from {stitched_path.name}: shape {stitched.shape}")
+        anchor_idx = resolve_anchor(node_names, cfg)
         # One "chunk" spanning the shortened timeline: the frame remap is keyed
         # by shortened index, which is what this array already is.
-        _expand_and_report(args, sd, stitched, [stitched], node_names,
+        _expand_and_report(args, cfg, sd, stitched, [stitched], node_names,
                            track_names, max_interp, fps, freeze_thresh,
-                           skip_video)
+                           skip_video, anchor_idx)
         return
 
     # ── Phase A: Parse DIPLOMAT output ────────────────────────────────────
@@ -879,18 +972,19 @@ def main():
             track_names = tracks_n
         log.info(f"  {csv_path.name}: {arr.shape}")
 
+    anchor_idx = resolve_anchor(node_names, cfg)
+
     # ── Phase B: Stitch chunks ────────────────────────────────────────────
     log.info(f"Phase B: Stitching {len(chunk_arrays)} chunks")
     stitched = stitch_chunks(
-        chunk_arrays, node_names, max_animals, max_link_dist,
+        chunk_arrays, node_names, max_animals, max_link_dist, anchor_idx,
     )
     log.info(f"  Stitched shape: {stitched.shape}")
 
     # ── Phase C: Global fragment linking ──────────────────────────────────
-    ti = _node_idx(node_names, "thorax")
     log.info("Phase C: Global fragment linking")
     stitched = global_stitch(
-        stitched, ti, max_stitch_gap, stitch_dist, heading_weight, no_link_cost, max_animals,
+        stitched, anchor_idx, max_stitch_gap, stitch_dist, heading_weight, no_link_cost, max_animals,
     )
 
     save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names)
@@ -902,15 +996,15 @@ def main():
                  "once corrections are done.")
         return
 
-    _expand_and_report(args, sd, stitched, chunk_arrays, node_names,
+    _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
                        track_names, max_interp, fps, freeze_thresh,
-                       skip_video)
+                       skip_video, anchor_idx)
 
 
 
-def _expand_and_report(args, sd, stitched, chunk_arrays, node_names,
+def _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
                        track_names, max_interp, fps, freeze_thresh,
-                       skip_video):
+                       skip_video, anchor_idx):
     """Expand to the original timeline, then derive metrics and video.
 
     Split out so it can run either straight after stitching, or later
@@ -937,7 +1031,8 @@ def _expand_and_report(args, sd, stitched, chunk_arrays, node_names,
 
     # ── Metrics ───────────────────────────────────────────────────────────
     log.info("Computing per-frame metrics")
-    metrics_df = compute_basic_metrics(full, node_names, fps, freeze_thresh)
+    metrics_df = compute_basic_metrics(full, node_names, fps, freeze_thresh,
+                                       anchor_idx)
     metrics_df.to_csv(sd / "metrics_perframe.csv", index=False)
     log.info(f"  Saved: metrics_perframe.csv ({len(metrics_df)} rows)")
 
@@ -968,6 +1063,7 @@ def _expand_and_report(args, sd, stitched, chunk_arrays, node_names,
                 node_names,
                 cfg,
                 crop_rect,
+                anchor_idx,
             )
 
     log.info("\nAll phases complete.")

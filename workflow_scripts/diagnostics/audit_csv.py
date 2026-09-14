@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Audit a DIPLOMAT-driver CSV for tracking pathologies."""
+"""Audit a DIPLOMAT-driver CSV for tracking pathologies.
+
+    python audit_csv.py <csv> [anchor_node]
+"""
 import sys
 import numpy as np
 import pandas as pd
@@ -31,7 +34,11 @@ for t in tracks:
     print(f"  {t}: {same.mean():.3f}")
 print()
 
-anchor = nodes[1] if len(nodes) > 1 else nodes[0]
+# The part the models anchor on: thorax on the 3-node model, c3 on the 5-node
+# one. Both sit mid-chain, so the middle node is the default.
+anchor = sys.argv[2] if len(sys.argv) > 2 else nodes[len(nodes) // 2]
+if anchor not in nodes:
+    sys.exit(f"anchor {anchor!r} is not a tracked node: {nodes}")
 X = np.stack([df[(t, anchor, "x")].values for t in tracks], 1)
 Y = np.stack([df[(t, anchor, "y")].values for t in tracks], 1)
 d = np.sqrt((X[:, :, None] - X[:, None, :]) ** 2
