@@ -55,6 +55,20 @@ Usage
   python 01_prep_data.py /path/to/raw_video_parent [vid_folder_name ...]
                          [--skip-crop]           # no crop, full frame
                          [--skip-gui]            # use workflow_config.yaml values
+                         [--skip-ocr]            # no timestamp OCR
+                         [--regions-only]        # merge + mark regions, then stop
+
+Marking regions and processing separately
+-----------------------------------------
+  Region marking needs a display; everything after it does not, and motion
+  detection on a long recording takes an hour or more. To mark every session
+  in one sitting at the machine and leave the rest to run headless:
+
+    python 01_prep_data.py PARENT sessA sessB --regions-only   # at the console
+    python 01_prep_data.py PARENT sessA sessB                  # later, over SSH
+
+  A saved analysis_config.json is always reused, with or without the GUI;
+  delete it to mark a session again.
                          [--chunk-frames N]      # max frames per motion chunk
                          [--threshold T]         # motion pixel threshold
                          [--min-area A]          # min contour area in px²
@@ -902,6 +916,49 @@ def select_all_regions(video_path: Path, cfg: dict,
 # Config loading + session discovery (shared helpers)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _resolve_regions(session: Path, merged: Path, cfg: dict, launch_gui: bool,
+                     skip_ocr: bool, skip_crop: bool) -> tuple:
+    """Where one session's crop, OCR region, zones and objects come from.
+
+    A saved analysis_config.json wins, with or without the GUI. It used to be
+    reused only when the GUI was enabled: --skip-gui took the regions from
+    workflow_config.yaml instead and wrote them over the file, so a headless
+    re-run after marking by hand replaced the marking with the config's
+    placeholders -- no crop and empty zones. Delete the file to re-mark.
+
+    Returns crop_rect, ocr_region, zones, objects, and whether they were read
+    from the saved file.
+    """
+    acfg_path = session / "analysis_config.json"
+    if acfg_path.exists():
+        log.info(f"Using the regions saved in {acfg_path.name} "
+                 f"(delete it to mark this session again).")
+        with open(acfg_path) as fh:
+            acfg = json.load(fh)
+        zones = [{"name": z["name"], "points": z["coordinates"]}
+                 for z in acfg.get("zones", [])]
+        objects = [{"name": o["name"], "points": o["coordinates"]}
+                   for o in acfg.get("objects", [])]
+        return acfg.get("crop_rect"), acfg.get("ocr_region"), zones, objects, True
+
+    if launch_gui:
+        log.info("Launching napari region-marking GUI…")
+        try:
+            crop_rect, ocr_region, zones, objects = select_all_regions(
+                merged, cfg, skip_ocr=skip_ocr, skip_crop=skip_crop)
+        except ImportError:
+            log.error(
+                "napari is not installed.  Install it:\n"
+                "  pip install 'napari[all]>=0.4.19'\n"
+                "OR pass --skip-gui to use values from workflow_config.yaml.")
+            sys.exit(1)
+        return crop_rect, ocr_region, zones, objects, False
+
+    log.info("GUI skipped — using regions from workflow_config.yaml.")
+    return (cfg.get("crop"), cfg.get("ocr_region"),
+            cfg.get("zones", []) or [], cfg.get("objects", []) or [], False)
+# ══════════════════════════════════════════════════════════════════════════════
+
 def _load_workflow_config(script_path: Path, main_dir: Path) -> dict:
     """Search for workflow_config.yaml near the script, in main_dir, and cwd."""
     import yaml
@@ -1006,6 +1063,10 @@ def main() -> None:
                         help="Skip OCR timestamp extraction")
     parser.add_argument("--ocr-every", type=int, default=None,
                         help="Sample every N frames for OCR. Overrides config.")
+    parser.add_argument("--regions-only", action="store_true",
+                        help="Merge and mark regions, write analysis_config.json, "
+                             "then stop. A later run without the flag reuses the "
+                             "saved regions and needs no display.")
 
     args = parser.parse_args()
     main_dir = args.main_dir.resolve()
@@ -1041,6 +1102,9 @@ def main() -> None:
     # skip_gui in the config) suppresses the viewer, in which case every region
     # is read from workflow_config.yaml.
     launch_gui = not skip_gui
+    if args.regions_only and skip_gui:
+        sys.exit("ERROR: --regions-only marks regions in the GUI, so it cannot be "
+                 "combined with --skip-gui or skip_gui: true.")
 
     # ── Process each session ──────────────────────────────────────────────────
     sessions = list(_discover_sessions(
@@ -1069,46 +1133,27 @@ def main() -> None:
         # Probe actual FPS from the merged video; config value is last resort.
         fps = _probe_fps(merged, fallback=cfg.get("fps", 25.0))
 
-        # ── Stage 2: Region marking (GUI) or config fallback ──────────────────
-        # Where the regions come from is independent of whether we crop, run
-        # OCR, or mark zones — each is switched separately.
-        acfg_path = session / "analysis_config.json"
+        # ── Stage 2: Regions: a saved marking, the GUI, or the config ─────────
+        crop_rect, ocr_region, zones, objects, from_file = _resolve_regions(
+            session, merged, cfg, launch_gui, skip_ocr, skip_crop)
 
-        if launch_gui and acfg_path.exists():
-            log.info("analysis_config.json already exists — skipping GUI.")
-            with open(acfg_path) as fh:
-                acfg = json.load(fh)
-            crop_rect  = acfg.get("crop_rect")
-            ocr_region = acfg.get("ocr_region")
-            zones      = [{"name": z["name"], "points": z["coordinates"]}
-                          for z in acfg.get("zones", [])]
-            objects    = [{"name": o["name"], "points": o["coordinates"]}
-                          for o in acfg.get("objects", [])]
+        # Saved before any slow stage, so a marking survives a later failure.
+        # A marking read back from the file is left exactly as it was.
+        if not from_file:
+            write_analysis_config(session, zones, objects,
+                                  fps=fps, crop_rect=crop_rect,
+                                  ocr_region=ocr_region)
 
-        elif launch_gui:
-            log.info("Launching napari region-marking GUI…")
-            try:
-                crop_rect, ocr_region, zones, objects = select_all_regions(
-                    merged, cfg, skip_ocr=skip_ocr, skip_crop=skip_crop)
-            except ImportError:
-                log.error(
-                    "napari is not installed.  Install it:\n"
-                    "  pip install 'napari[all]>=0.4.19'\n"
-                    "OR pass --skip-gui to use values from workflow_config.yaml.")
-                sys.exit(1)
+        if args.regions_only:
+            log.info(f"Regions saved for {vid_name}; stopping here (--regions-only). "
+                     f"Run again without it to crop and motion-shorten.")
+            continue
 
-        else:
-            log.info("GUI skipped — using regions from workflow_config.yaml.")
-            crop_rect  = cfg.get("crop")
-            ocr_region = cfg.get("ocr_region")
-            zones      = cfg.get("zones", []) or []
-            objects    = cfg.get("objects", []) or []
-
-        # ── Cropping, applied however the region was obtained ─────────────────
         if skip_crop and crop_rect:
             log.info("Cropping disabled — ignoring the marked crop region.")
             crop_rect = None
 
+        # ── Cropping, applied however the region was obtained ─────────────────
         if crop_rect:
             x, y, w, h = crop_rect
             log.info(f"Crop: x={x} y={y} w={w} h={h}")
@@ -1125,11 +1170,6 @@ def main() -> None:
                                sample_every=ocr_every)
         else:
             log.info("OCR skipped.")
-            
-        # ── Stage 2c: Save analysis_config.json ──────────────────────────────
-        write_analysis_config(session, zones, objects,
-                              fps=fps, crop_rect=crop_rect,
-                              ocr_region=ocr_region)
 
         # ── Stage 3: Motion detection ─────────────────────────────────────────
         chunk_dir = session / "motion_chunks"
@@ -1143,11 +1183,9 @@ def main() -> None:
 
         log.info(f"Session {vid_name} complete.")
         log.info(f"  Motion chunks ({len(chunks)}): {chunk_dir}")
-        log.info("  Next step — run DIPLOMAT tracking:")
-        log.info(f"    python 02_diplomat_track.py {session} \\")
-        log.info("        --centroid-model /path/to/centroid/trial4 \\")
-        log.info("        --instance-model /path/to/centered_instance/trial4 \\")
-        log.info("        --num-animals 6 --batch-size 4")
+        log.info("  Next step — run DIPLOMAT tracking (models and animal count "
+                 "come from workflow_config.yaml):")
+        log.info(f"    python 02_diplomat_track.py {session}")
 
 
 if __name__ == "__main__":

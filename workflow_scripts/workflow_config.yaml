@@ -290,7 +290,7 @@ skip_crop: false
 
 # ── Timestamp OCR (step 01) ──────────────────────────────────────────────────
 # true = skip timestamp extraction entirely; no OCR region is asked for.
-skip_ocr: false
+skip_ocr: true
 # [x0, y0, x1, y1] in uncropped frame pixels, or null to mark it in the GUI.
 ocr_region: null
 # Sample every Nth frame for OCR. 1 = every frame.
