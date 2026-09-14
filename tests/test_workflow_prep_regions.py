@@ -64,3 +64,30 @@ def test_gui_marks_when_nothing_saved(prep, tmp_path, monkeypatch):
     monkeypatch.setattr(prep, "select_all_regions", lambda *a, **k: marked)
     result = prep._resolve_regions(tmp_path, tmp_path / "merged.mp4", CFG, True, True, False)
     assert result == (*marked, False)
+
+
+# ── frame rate ───────────────────────────────────────────────────────────────
+
+class _Probe:
+    returncode = 0
+    stderr = ""
+
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+
+def _fake_ffprobe(monkeypatch, prep, r_rate, avg_rate):
+    payload = json.dumps({"streams": [{"r_frame_rate": r_rate, "avg_frame_rate": avg_rate}]})
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffprobe")
+    monkeypatch.setattr(prep.subprocess, "run", lambda *a, **k: _Probe(payload))
+
+
+def test_fps_uses_the_nominal_rate_when_it_agrees(prep, monkeypatch, tmp_path):
+    _fake_ffprobe(monkeypatch, prep, "20/1", "180000000/8999939")
+    assert prep._probe_fps(tmp_path / "v.mp4") == 20.0
+
+
+def test_fps_ignores_a_concat_timebase_artefact(prep, monkeypatch, tmp_path):
+    """full_open's stream-copy merge: r_frame_rate 59.94 from 20 fps chunks."""
+    _fake_ffprobe(monkeypatch, prep, "60000/1001", "590364493/29570513")
+    assert prep._probe_fps(tmp_path / "v.mp4") == pytest.approx(19.965, abs=0.01)

@@ -172,6 +172,7 @@ def _probe_fps(video_path: Path, fallback: float = 25.0) -> float:
             if result.returncode == 0:
                 data = _json.loads(result.stdout)
                 streams = data.get("streams", [{}])
+                rates = {}
                 for key in ("r_frame_rate", "avg_frame_rate"):
                     raw = streams[0].get(key, "") if streams else ""
                     if "/" in raw:
@@ -179,8 +180,24 @@ def _probe_fps(video_path: Path, fallback: float = 25.0) -> float:
                         if int(den) != 0:
                             fps = float(num) / float(den)
                             if 1.0 < fps < 1000.0:
-                                log.info(f"FPS (ffprobe {key}): {fps:.4f}  [{video_path.name}]")
-                                return fps
+                                rates[key] = fps
+                # r_frame_rate is the nominal rate and normally the right one,
+                # but a stream-copy concat can leave a timebase artefact there:
+                # one merge of 20 fps chunks read r_frame_rate 59.94 while
+                # avg_frame_rate (frames over duration) read 19.97. Every
+                # velocity would have come out three times too high.
+                if "r_frame_rate" in rates and "avg_frame_rate" in rates:
+                    nominal, measured = rates["r_frame_rate"], rates["avg_frame_rate"]
+                    if abs(nominal - measured) > 0.05 * measured:
+                        log.warning(
+                            f"FPS: r_frame_rate {nominal:.4f} disagrees with "
+                            f"avg_frame_rate {measured:.4f}; using the average  "
+                            f"[{video_path.name}]")
+                        return measured
+                for key in ("r_frame_rate", "avg_frame_rate"):
+                    if key in rates:
+                        log.info(f"FPS (ffprobe {key}): {rates[key]:.4f}  [{video_path.name}]")
+                        return rates[key]
         except Exception as exc:
             log.debug(f"ffprobe failed ({exc}), falling back to cv2")
 
