@@ -231,12 +231,13 @@ class DLFSReader(FrameReader):
 
         next = file.read(4)
         if next == DLFSConstants.SKELETON_CHUNK_MAGIC:
-            edge_count = from_bytes(file.read(4), luint32)
-            edges = [None] * len(edge_count)
-            for i in range(len(edges)):
+            # An edge count, then that many (index, index) pairs.
+            edge_count = int(from_bytes(file.read(4), luint32))
+            edges = [None] * edge_count
+            for i in range(edge_count):
                 edges[i] = (
-                    from_bytes(file.read(4), luint32),
-                    from_bytes(file.read(4), luint32),
+                    int(from_bytes(file.read(4), luint32)),
+                    int(from_bytes(file.read(4), luint32)),
                 )
             next = file.read(4)
             self._header.skeleton = edges
@@ -509,17 +510,21 @@ class DLFSWriter(FrameWriter):
             self._out_file.write(to_bytes(len(body_bytes), luint16))
             self._out_file.write(body_bytes)
 
-        self._out_file.write(DLFSConstants.SKELETON_CHUNK_MAGIC)
-        self._out_file.write(to_bytes(len(header.skeleton) / 2, luint32))
-        for edge in header.skeleton:
-            self._out_file.write(to_bytes(edge[0], luint32))
-            self._out_file.write(to_bytes(edge[1], luint32))
-
-        # The frame lookup chunk...
+        # The frame lookup chunk. The reader asserts it comes directly after
+        # the body part names, so the skeleton cannot be written ahead of it.
         self._out_file.write(DLFSConstants.FRAME_LOOKUP_MAGIC)
         self._flup_offset = self._out_file.tell()
         self._out_file.write(bytes(header.number_of_frames * 8))
         self._frame_offsets = np.zeros(header.number_of_frames, dtype=luint64)
+
+        # Skeleton chunk: an edge count, then (index, index) pairs. It used to
+        # precede the lookup chunk and carry half the edge count, so a frame
+        # store with a skeleton could not be read back.
+        self._out_file.write(DLFSConstants.SKELETON_CHUNK_MAGIC)
+        self._out_file.write(to_bytes(len(header.skeleton), luint32))
+        for edge in header.skeleton:
+            self._out_file.write(to_bytes(edge[0], luint32))
+            self._out_file.write(to_bytes(edge[1], luint32))
 
         # Finish by writing the begining of the frame data chunk:
         self._out_file.write(DLFSConstants.FRAME_DATA_CHUNK_MAGIC)

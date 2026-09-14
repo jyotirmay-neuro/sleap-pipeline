@@ -127,6 +127,15 @@ def _analyze_frame_store(
                 skeleton,
             ) = frame_reader.get_header().to_list()
 
+            # The header stores index pairs; everything downstream (the
+            # CreateSkeleton pass with linked_parts None, plotting) expects part
+            # names, as a video run provides.
+            skeleton = [
+                (bp_lst[int(a)], bp_lst[int(b)])
+                for a, b in (skeleton or [])
+                if int(a) < len(bp_lst) and int(b) < len(bp_lst)
+            ]
+
             video_metadata, __ = _get_video_metadata(
                 "diplomat_frame_store",
                 bp_lst,
@@ -191,10 +200,13 @@ def _analyze_frame_store(
                         print(f"Running post-processing algorithms...")
                         poses = pred.on_end(post_pbar)
                         if poses is not None:
+                            # `poses`, not the last batch's `pose`: predictors
+                            # that return everything at the end (the segmented
+                            # engine) crashed here on None.
                             labels[
-                                frames_done : frames_done + pose.get_frame_count()
-                            ] = pose.get_all()
-                            frames_done += pose.get_frame_count()
+                                frames_done : frames_done + poses.get_frame_count()
+                            ] = poses.get_all()
+                            frames_done += poses.get_frame_count()
 
             if frames_done != len(labels):
                 raise ValueError(

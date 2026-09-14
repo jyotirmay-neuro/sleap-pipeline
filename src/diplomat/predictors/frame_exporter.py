@@ -70,6 +70,28 @@ class FrameExporter(Predictor):
             self._out_file.close()
             self._out_file = None
 
+    def _skeleton_indices(self, skeleton) -> list:
+        """The skeleton as stored-part index pairs, which is what the header holds.
+
+        Frontends describe skeletons by part name (the sleap frontend gives
+        ("c1", "c2") pairs). Passed through unconverted, the header rejected
+        them and no frame store could be exported with a skeleton.
+        """
+        if not skeleton:
+            return []
+        names = (
+            self.bodyparts if (self._bp_to_idx is None) else list(self._bp_to_idx.keys())
+        )
+        index = {name: i for i, name in enumerate(names)}
+        pairs = []
+        for a, b in skeleton:
+            if isinstance(a, str) or isinstance(b, str):
+                if a in index and b in index:  # skip links to parts not stored
+                    pairs.append((index[a], index[b]))
+            else:
+                pairs.append((int(a), int(b)))
+        return pairs
+
     def _on_frames(self, scmap: TrackingData) -> Optional[Pose]:
         # If we are just starting, write the header, body part names chunk, and magic for frame data chunk...
         s = self.settings
@@ -89,7 +111,7 @@ class FrameExporter(Predictor):
                     if (self._bp_to_idx is None)
                     else list(self._bp_to_idx.keys())
                 ),
-                skeleton if (skeleton is not None) else []
+                self._skeleton_indices(skeleton),
             )
 
             self._frame_writer = DLFSWriter(

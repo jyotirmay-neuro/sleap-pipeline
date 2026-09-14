@@ -71,13 +71,15 @@ def edge_list(lister: list):
         if (
             not isinstance(item, (list, tuple))
             or len(item) != 2
-            or all(isinstance(v, int) for v in item)
+            or not all(isinstance(v, (int, np.integer)) for v in item)
         ):
             raise ValueError("Must be a list of 2 integer tuples!")
         a, b = item
         lister_new.add(tuple(sorted([int(a), int(b)])))
 
-    return list(lister_new).sort()
+    # The check above used to reject exactly the integer pairs it asks for,
+    # and list.sort() returns None, so no header could hold a skeleton.
+    return sorted(lister_new)
 
 
 def non_max_int32(val: luint32) -> Optional[int]:
