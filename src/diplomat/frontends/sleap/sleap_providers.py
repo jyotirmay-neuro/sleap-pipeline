@@ -557,6 +557,13 @@ def _local_peak_estimation(
     )
     rb, r_row, r_col, rp = np.nonzero(peaks)
 
+    if len(rb) == 0:
+        # Nothing cleared the threshold in this batch, e.g. every animal hidden.
+        # Cutting refinement windows around zero peaks took np.min of an empty
+        # array and ended the whole run; callers already handle no peaks.
+        empty = np.zeros(0, dtype=np.float32)
+        return (rb, empty, empty.copy(), rp)
+
     if offsets is not None:
         offsets_per_crop = offsets[rb, r_row, r_col, rp]
     elif integral_refinement > 1:
