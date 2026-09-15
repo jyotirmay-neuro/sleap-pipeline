@@ -198,7 +198,7 @@ diplomat:
           # MITViterbi's `standard_deviation: auto`.
           bin_size: 2
           ignore_bins_below: 1
-          std_multiplier: 3
+          std_multiplier: 4.0
           DEBUG: false
 
       - - CreateSkeleton
@@ -208,12 +208,12 @@ diplomat:
           # (e.g. [[c1, c5]]) would add non-adjacent constraints; false
           # disables the pass outright.
           linked_parts: null
-          part_weights: null
+          part_weights: [[c1, c2, 16.2], [c2, c3, 14.8], [c3, c4, 15.5], [c4, c5, 14.7], [c1, c3, 31.1], [c2, c4, 30.7], [c3, c5, 30.0], [c1, c5, 60.7]]
           bin_size: 2
           bin_offset: 0
           max_amplitude: 1
-          min_amplitude: 0.2
-          std_multiplier: 1
+          min_amplitude: 0.05
+          std_multiplier: 4.0
           DEBUG: false
 
     # ── Per-segment passes ──────────────────────────────────────────────────
@@ -224,18 +224,18 @@ diplomat:
           # to 10 changed nothing (1.53 vs 1.50 bodies/frame).
           standard_deviation: auto
           amplitude: 1
-          lowest_value: 0
+          lowest_value: 1.0e-06
           # Prior probability of any obscured-state cell.
-          obscured_probability: 1.0e-08
+          obscured_probability: 0.2
           enter_state_probability: 1.0e-12
           enter_state_exit_probability: 0.9999
           # Max candidate points kept per frame; the strongest survive.
-          obscured_survival_max: 50
+          obscured_survival_max: 200
           gaussian_plateau: null
           square_distances: false
           lowest_skeleton_score: -.inf
           # How much less likely an occluded transition is than an in-frame one.
-          occluded_transition_probability: 0.5
+          occluded_transition_probability: 0.7
 
           # ── Skeleton prior ──
           # On, at a much lower weight than DIPLOMAT's default of 0.1.
@@ -255,7 +255,7 @@ diplomat:
           # clip of your data before a long batch, and compare fragments and
           # frac_folded between weights.
           include_skeleton: true
-          skeleton_weight: 0.01
+          skeleton_weight: 9.0
 
 # =============================================================================
 # 4. PRE-PROCESSING (01_prep_data.py)
