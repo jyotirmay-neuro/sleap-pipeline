@@ -51,6 +51,7 @@ import torchvision  # noqa: F401  (must precede any tensorflow import)
 
 import argparse
 import logging
+import os
 import shutil
 import sys
 import time
@@ -114,8 +115,89 @@ def _validate_model_dir(name: str, model_dir: Path) -> None:
 # Tracking
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Measured on a five-animal, five-part session: a 4.5 GB state file for 14,367
+# frames, on top of a copy of the video that DIPLOMAT puts at the front of it.
+DIPUI_BYTES_PER_FRAME = 330_000
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, ValueError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _claim_state_file(dipui_path: Path) -> Optional[Path]:
+    """Take this chunk's state file, or None when another live run holds it.
+
+    Two runs of the same session would otherwise write one file: the second
+    deletes the first's, the first keeps writing to an unlinked inode, and both
+    end with nothing to correct.
+    """
+    lock = dipui_path.with_name(dipui_path.name + ".lock")
+    for attempt in (1, 2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return lock
+        except FileExistsError:
+            if attempt == 2:
+                return None
+            holder = ""
+            try:
+                holder = lock.read_text().strip()
+            except OSError:
+                pass
+            if holder.isdigit() and _pid_alive(int(holder)):
+                return None
+            log.warning(f"  clearing a lock left by run {holder or '?'} on {dipui_path.name}")
+            lock.unlink(missing_ok=True)
+            dipui_path.unlink(missing_ok=True)
+    return None
+
+
+def _state_file_bytes(chunk: Path) -> int:
+    """Roughly how much room this chunk's state file will need."""
+    frames = 0
+    remap = chunk.with_name(f"frame_remap_{chunk.stem.split('_')[-1]}.csv")
+    if remap.exists():
+        try:
+            frames = max(sum(1 for _ in remap.open()) - 1, 0)
+        except OSError:
+            frames = 0
+    video = chunk.stat().st_size if chunk.exists() else 0
+    return video + frames * DIPUI_BYTES_PER_FRAME
+
+
+def _sweep_state_files(dipui_dir: Path, session_name: str) -> None:
+    """Drop this session's state files that no live run is holding.
+
+    A chunk that crashed or was killed leaves its state behind — tens of GB for
+    a long session — and nothing else ever reclaims it.
+    """
+    for stranded in sorted(dipui_dir.glob(f"{session_name}__*.dipui")):
+        lock = stranded.with_name(stranded.name + ".lock")
+        if lock.exists():
+            holder = ""
+            try:
+                holder = lock.read_text().strip()
+            except OSError:
+                pass
+            if holder.isdigit() and _pid_alive(int(holder)):
+                continue
+            lock.unlink(missing_ok=True)
+        size = stranded.stat().st_size
+        stranded.unlink(missing_ok=True)
+        log.info(f"  reclaimed {size / 1e9:.1f} GB from an unfinished run: {stranded.name}")
+
+
 def _collect_outputs(chunk: Path, out_csv: Path,
-                     dipui_path: Optional[Path] = None) -> bool:
+                     dipui_path: Optional[Path] = None,
+                     started_at: Optional[float] = None) -> bool:
     """Move DIPLOMAT's output next to the other predictions, under our name.
 
     DIPLOMAT writes `<video>.diplomat_<Predictor><suffix>.csv` beside the video.
@@ -153,19 +235,37 @@ def _collect_outputs(chunk: Path, out_csv: Path,
     # Keep the .dipui alongside it so `diplomat interact` can reopen the run.
     # SegmentedFramePassEngine only writes one when it is backed by disk, so
     # with `storage_mode: memory` there is nothing to move and this is a no-op.
-    # It may sit on another disk, so this is a copy-and-delete, not a rename.
     target = out_csv.with_suffix(".dipui")
     candidates = [dipui_path] if dipui_path else []
     for d in search_dirs:
         candidates += sorted(d.glob(f"{chunk.stem}*.dipui"))
+
     for found in candidates:
         if found is None or not found.exists():
             continue
+        # An abandoned state file from an earlier attempt is not this run's:
+        # moving it next to the fresh predictions would put the correction UI
+        # on tracks that no longer exist.
+        if started_at is not None and found.stat().st_mtime < started_at - 60:
+            log.warning(f"  ignoring {found}: older than this run, so not its state file")
+            continue
+        size = found.stat().st_size
+        # It now lives on another disk, so this copies rather than renames, and
+        # a copy that dies part-way would otherwise leave a truncated file that
+        # looks complete. Land it under a working name and swap it in.
+        staging = target.with_name(target.name + ".partial")
         try:
-            shutil.move(str(found), str(target))
-            log.info(f"  kept dipui: {target.name} ({target.stat().st_size / 1e9:.1f} GB)")
+            staging.unlink(missing_ok=True)
+            shutil.move(str(found), str(staging))
+            if staging.stat().st_size != size:
+                raise OSError(f"only {staging.stat().st_size} of {size} bytes arrived")
+            staging.replace(target)
+            log.info(f"  kept dipui: {target.name} ({size / 1e9:.1f} GB)")
         except OSError as e:
-            log.warning(f"  could not move {found}: {e}")
+            staging.unlink(missing_ok=True)
+            log.error(f"  could not keep the correction state from {found}: {e}")
+            log.error("  the tracking output above is unaffected, but `diplomat interact` "
+                      "will not open this chunk")
         break
 
     return True
@@ -215,27 +315,38 @@ def _track_chunk(
             "cannot be opened later with `diplomat interact`. Use 'hybrid' or "
             "'disk' if you want to correct these tracks.")
 
-    t_start = time.monotonic()
-    try:
-        diplomat.track_with(
-            config=[str(centroid_dir), str(instance_dir)],
-            videos=[str(chunk)],
-            num_outputs=num_animals,
-            batch_size=batch_size,
-            predictor=predictor_name,
-            predictor_settings=settings,
-            **extra_model_args,
-        )
-    except SystemExit as e:
-        # DIPLOMAT calls sys.exit(1) when no frontend matches the config.
-        log.error(f"  DIPLOMAT exited during {chunk.name} (code {e.code})")
-        return False
-    except Exception as e:
-        log.error(f"  DIPLOMAT failed on {chunk.name}: {type(e).__name__}: {e}")
+    lock = _claim_state_file(dipui_path) if dipui_dir else None
+    if dipui_dir and lock is None:
+        log.error(f"  another run is already writing {dipui_path.name}; skipping {chunk.name}")
         return False
 
-    log.info(f"  {chunk.name} tracked in {time.monotonic() - t_start:.0f}s")
-    return _collect_outputs(chunk, out_csv, dipui_path)
+    t_start, started_at = time.monotonic(), time.time()
+    try:
+        try:
+            diplomat.track_with(
+                config=[str(centroid_dir), str(instance_dir)],
+                videos=[str(chunk)],
+                num_outputs=num_animals,
+                batch_size=batch_size,
+                predictor=predictor_name,
+                predictor_settings=settings,
+                **extra_model_args,
+            )
+        except SystemExit as e:
+            # DIPLOMAT calls sys.exit(1) when no frontend matches the config.
+            log.error(f"  DIPLOMAT exited during {chunk.name} (code {e.code})")
+            return False
+        except Exception as e:
+            log.error(f"  DIPLOMAT failed on {chunk.name}: {type(e).__name__}: {e}")
+            return False
+
+        log.info(f"  {chunk.name} tracked in {time.monotonic() - t_start:.0f}s")
+        return _collect_outputs(chunk, out_csv, dipui_path, started_at)
+    finally:
+        # Held until the state file has been collected, so nothing else can
+        # delete it in between.
+        if lock is not None:
+            lock.unlink(missing_ok=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -337,12 +448,26 @@ def main():
     dipui_dir = cfg.get("dipui_dir")
     if dipui_dir:
         dipui_dir = Path(dipui_dir).expanduser()
-        dipui_dir.mkdir(parents=True, exist_ok=True)
-        same_disk = dipui_dir.stat().st_dev == args.session_dir.stat().st_dev
-        log.info(f"Dipui dir: {dipui_dir}"
-                 + ("  (same disk as the session — nothing gained)" if same_disk else ""))
+        try:
+            dipui_dir.mkdir(parents=True, exist_ok=True)
+            probe = dipui_dir / f".writable_{os.getpid()}"
+            probe.touch()
+            probe.unlink()
+        except OSError as e:
+            # A path that cannot be made or written — an SSD that did not mount,
+            # a typo, a read-only mount — must not take the whole run down.
+            log.warning(f"Cannot use dipui_dir {dipui_dir} ({e}); keeping the state "
+                        f"file beside the video instead")
+            dipui_dir = None
     else:
         dipui_dir = None
+
+    if dipui_dir:
+        free = shutil.disk_usage(dipui_dir).free
+        same_disk = dipui_dir.stat().st_dev == args.session_dir.stat().st_dev
+        log.info(f"Dipui dir: {dipui_dir}  ({free / 1e9:.0f} GB free)"
+                 + ("  — same disk as the session, so nothing is gained" if same_disk else ""))
+        _sweep_state_files(dipui_dir, args.session_dir.resolve().name)
 
     log.info(f"\nSession:   {args.session_dir}")
     log.info(f"Chunks:    {len(chunks)}")
@@ -357,6 +482,22 @@ def main():
             log.info(f"  SKIP {chunk.name} (output exists, use --force to redo)")
             continue
         log.info(f"\n{'=' * 60}\nProcessing: {chunk.name}")
+
+        # Hybrid storage writes the state file only once every frame has been
+        # tracked, so running out of room there throws away the whole chunk
+        # after all of its GPU time.
+        needed = _state_file_bytes(chunk)
+        short = [(what, place, shutil.disk_usage(place).free)
+                 for what, place in (("state file", dipui_dir or chunk.parent),
+                                     ("predictions", out_dir))
+                 if shutil.disk_usage(place).free < needed * 1.15]
+        if short:
+            for what, place, free in short:
+                log.error(f"  SKIP {chunk.name}: needs about {needed / 1e9:.0f} GB for the "
+                          f"{what} on {place}, which has {free / 1e9:.0f} GB free")
+            failed.append(chunk.name)
+            continue
+
         ok = _track_chunk(
             chunk=chunk,
             out_csv=out_csv,
