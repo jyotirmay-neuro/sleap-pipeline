@@ -72,6 +72,15 @@ objects:
 # Number of frames per GPU batch. Higher = faster but more VRAM.
 batch_size: 4
 
+# Where tracking writes its .dipui state file, which `diplomat interact`
+# reopens for correction. Disk-backed storage rewrites this file's own
+# bookkeeping on every chunk write, so a 4.5 GB state cost 1.5 TB of writes:
+# measured on the session disk (34 MB/s) that phase took longer than the
+# tracking itself, while the NVMe measures 4 GB/s. 02_diplomat_track.py moves
+# the file next to the predictions when a chunk finishes, so nothing else
+# changes. Set to null to write it beside the video, as before.
+dipui_dir: /var/tmp/diplomat_dipui
+
 # DIPLOMAT-specific settings
 diplomat:
   # Number of animals (n_animals above takes precedence in 02_diplomat_track.py)

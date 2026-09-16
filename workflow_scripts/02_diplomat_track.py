@@ -114,7 +114,8 @@ def _validate_model_dir(name: str, model_dir: Path) -> None:
 # Tracking
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _collect_outputs(chunk: Path, out_csv: Path) -> bool:
+def _collect_outputs(chunk: Path, out_csv: Path,
+                     extra_dirs: Optional[List[Path]] = None) -> bool:
     """Move DIPLOMAT's output next to the other predictions, under our name.
 
     DIPLOMAT writes `<video>.diplomat_<Predictor><suffix>.csv` beside the video.
@@ -129,6 +130,10 @@ def _collect_outputs(chunk: Path, out_csv: Path) -> bool:
     real_parent = chunk.resolve().parent
     if real_parent != chunk.parent:
         search_dirs.append(real_parent)
+    # The .dipui may have been written to a faster disk; look there too.
+    for extra in extra_dirs or []:
+        if extra not in search_dirs:
+            search_dirs.append(extra)
 
     produced = []
     for d in search_dirs:
@@ -177,6 +182,7 @@ def _track_chunk(
     predictor_name: str,
     predictor_settings: Optional[dict],
     extra_model_args: dict,
+    dipui_dir: Optional[Path] = None,
 ) -> bool:
     import diplomat
 
@@ -186,7 +192,19 @@ def _track_chunk(
     # This path is ours to manage, so it overrides any value from the config.
     if settings.get("dipui_file"):
         log.warning("  ignoring dipui_file from the config — this script sets it")
-    settings["dipui_file"] = str(chunk.with_suffix(".dipui"))
+    # Disk-backed storage writes every frame's state into this file, and its
+    # own bookkeeping amplifies that enormously: a 4.5 GB state cost 1.5 TB of
+    # writes, which on a spinning disk took longer than the tracking itself.
+    # `dipui_dir` puts it on a fast disk; it is moved next to the predictions
+    # afterwards, where `diplomat interact` looks for it.
+    dipui_path = (Path(dipui_dir) / f"{chunk.stem}.dipui" if dipui_dir
+                  else chunk.with_suffix(".dipui"))
+    if dipui_path.exists():
+        # SFPE timestamps a new file rather than overwriting, so the abandoned
+        # state of a failed run would sit there filling the disk.
+        log.info(f"  removing the .dipui of an earlier run: {dipui_path}")
+        dipui_path.unlink()
+    settings["dipui_file"] = str(dipui_path)
 
     if str(settings.get("storage_mode", "hybrid")).lower() == "memory":
         log.warning(
@@ -214,7 +232,7 @@ def _track_chunk(
         return False
 
     log.info(f"  {chunk.name} tracked in {time.monotonic() - t_start:.0f}s")
-    return _collect_outputs(chunk, out_csv)
+    return _collect_outputs(chunk, out_csv, [dipui_path.parent])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -307,6 +325,22 @@ def main():
     out_dir = args.session_dir / "diplomat_predictions"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Where the .dipui is written while tracking runs. Left on the session's
+    # own disk it can dominate the run: the state file's bookkeeping amplifies
+    # writes by orders of magnitude (a 4.5 GB state cost 1.5 TB of writes), so
+    # a spinning disk spends longer on it than on the tracking. Point
+    # `dipui_dir` at an SSD; the file is moved back beside the predictions when
+    # the chunk finishes, which is where `diplomat interact` looks for it.
+    dipui_dir = cfg.get("dipui_dir")
+    if dipui_dir:
+        dipui_dir = Path(dipui_dir).expanduser()
+        dipui_dir.mkdir(parents=True, exist_ok=True)
+        same_disk = dipui_dir.stat().st_dev == args.session_dir.stat().st_dev
+        log.info(f"Dipui dir: {dipui_dir}"
+                 + ("  (same disk as the session — nothing gained)" if same_disk else ""))
+    else:
+        dipui_dir = None
+
     log.info(f"\nSession:   {args.session_dir}")
     log.info(f"Chunks:    {len(chunks)}")
     log.info(f"Animals:   {num_animals}")
@@ -330,6 +364,7 @@ def main():
             predictor_name=predictor_name,
             predictor_settings=predictor_settings,
             extra_model_args=extra_model_args,
+            dipui_dir=dipui_dir,
         )
         if not ok:
             failed.append(chunk.name)
