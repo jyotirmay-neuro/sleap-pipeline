@@ -115,7 +115,7 @@ def _validate_model_dir(name: str, model_dir: Path) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _collect_outputs(chunk: Path, out_csv: Path,
-                     extra_dirs: Optional[List[Path]] = None) -> bool:
+                     dipui_path: Optional[Path] = None) -> bool:
     """Move DIPLOMAT's output next to the other predictions, under our name.
 
     DIPLOMAT writes `<video>.diplomat_<Predictor><suffix>.csv` beside the video.
@@ -130,10 +130,6 @@ def _collect_outputs(chunk: Path, out_csv: Path,
     real_parent = chunk.resolve().parent
     if real_parent != chunk.parent:
         search_dirs.append(real_parent)
-    # The .dipui may have been written to a faster disk; look there too.
-    for extra in extra_dirs or []:
-        if extra not in search_dirs:
-            search_dirs.append(extra)
 
     produced = []
     for d in search_dirs:
@@ -157,16 +153,19 @@ def _collect_outputs(chunk: Path, out_csv: Path,
     # Keep the .dipui alongside it so `diplomat interact` can reopen the run.
     # SegmentedFramePassEngine only writes one when it is backed by disk, so
     # with `storage_mode: memory` there is nothing to move and this is a no-op.
+    # It may sit on another disk, so this is a copy-and-delete, not a rename.
+    target = out_csv.with_suffix(".dipui")
+    candidates = [dipui_path] if dipui_path else []
     for d in search_dirs:
-        found = sorted(d.glob(f"{chunk.stem}*.dipui"))
-        if not found:
+        candidates += sorted(d.glob(f"{chunk.stem}*.dipui"))
+    for found in candidates:
+        if found is None or not found.exists():
             continue
-        target = out_csv.with_suffix(".dipui")
         try:
-            shutil.move(str(found[0]), str(target))
-            log.info(f"  kept dipui: {target.name}")
+            shutil.move(str(found), str(target))
+            log.info(f"  kept dipui: {target.name} ({target.stat().st_size / 1e9:.1f} GB)")
         except OSError as e:
-            log.warning(f"  could not move {found[0].name}: {e}")
+            log.warning(f"  could not move {found}: {e}")
         break
 
     return True
@@ -197,7 +196,11 @@ def _track_chunk(
     # writes, which on a spinning disk took longer than the tracking itself.
     # `dipui_dir` puts it on a fast disk; it is moved next to the predictions
     # afterwards, where `diplomat interact` looks for it.
-    dipui_path = (Path(dipui_dir) / f"{chunk.stem}.dipui" if dipui_dir
+    # Every session names its chunks the same way, so a shared directory needs
+    # the session in the file name: two sessions tracking at once would
+    # otherwise write their state into one file and corrupt each other.
+    session_name = out_csv.resolve().parent.parent.name
+    dipui_path = (Path(dipui_dir) / f"{session_name}__{chunk.stem}.dipui" if dipui_dir
                   else chunk.with_suffix(".dipui"))
     if dipui_path.exists():
         # SFPE timestamps a new file rather than overwriting, so the abandoned
@@ -232,7 +235,7 @@ def _track_chunk(
         return False
 
     log.info(f"  {chunk.name} tracked in {time.monotonic() - t_start:.0f}s")
-    return _collect_outputs(chunk, out_csv, [dipui_path.parent])
+    return _collect_outputs(chunk, out_csv, dipui_path)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
