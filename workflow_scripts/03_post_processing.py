@@ -234,7 +234,220 @@ def resolve_anchor(node_names: list, cfg: dict) -> int:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Phase B: Chunk stitching (Hungarian on the anchor node at boundaries)
+# Body position: where an animal is, from whichever parts agree
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# The anchor alone used to decide where an animal was, so a hidden or misplaced
+# c3 lost the animal even when the other four parts sat in a perfectly good
+# body. The parts are tracked for redundancy: any two of them at their labelled
+# distance from each other place the body, and the anchor's position follows
+# from the labelled geometry. Three parts spanning the body also give a heading.
+#
+# A part that disagrees with the rest is ignored rather than trusted, so one
+# part stuck on a neighbouring animal no longer drags the position with it.
+
+TOLERANCE = 0.5      # a distance within 50% of its labelled value agrees
+MIN_SUPPORT = 2      # parts that must agree before a position is trusted
+
+
+def _config_part_weights(cfg: dict) -> Optional[list]:
+    """The labelled part distances handed to tracking, if the config carries them."""
+    passes = (cfg.get("diplomat", {}) or {}).get("predictor_settings", {}) or {}
+    for entry in passes.get("full_passes", []) or []:
+        if isinstance(entry, (list, tuple)) and len(entry) == 2 and entry[0] == "CreateSkeleton":
+            return (entry[1] or {}).get("part_weights")
+    return None
+
+
+def expected_link_distances(node_names: list, cfg: dict,
+                            tracks: Optional[np.ndarray] = None) -> Tuple[np.ndarray, str]:
+    """Expected distance in pixels between every pair of parts.
+
+    Prefers the labelled distances in the config (CreateSkeleton.part_weights),
+    which are the ones tracking itself was given. Without them it falls back to
+    the medians of these tracks, which is weaker: a body split across two
+    animals is consistent with itself and drags its own median.
+
+    Distances not listed directly are taken along the chain, so c1-c3 is
+    c1-c2 plus c2-c3. Returns the matrix and where the numbers came from.
+    """
+    n = len(node_names)
+    index = {name: i for i, name in enumerate(node_names)}
+    given = np.full((n, n), np.nan, dtype=np.float64)
+    source = "labelled distances in the config"
+
+    for a, b, dist in _config_part_weights(cfg) or []:
+        if a in index and b in index:
+            given[index[a], index[b]] = given[index[b], index[a]] = float(dist)
+
+    chain = np.array([given[i, i + 1] for i in range(n - 1)], dtype=np.float64)
+    if np.isnan(chain).any():
+        if tracks is None:
+            raise ValueError(
+                "No part_weights in the config and no tracks to measure: cannot "
+                "tell which parts belong to one body.")
+        source = "medians of these tracks (no part_weights in the config)"
+        for i in range(n - 1):
+            if np.isnan(chain[i]):
+                seg = np.linalg.norm(tracks[:, :, i, :] - tracks[:, :, i + 1, :], axis=-1)
+                chain[i] = np.nanmedian(seg)
+        if np.isnan(chain).any():
+            raise ValueError("Could not measure the distance between neighbouring parts.")
+
+    cumulative = np.concatenate([[0.0], np.cumsum(chain)])
+    expected = np.abs(cumulative[:, None] - cumulative[None, :])
+    known = ~np.isnan(given)
+    expected[known] = given[known]
+    np.fill_diagonal(expected, 0.0)
+    return expected, source
+
+
+def _group_for_pattern(det_bits: int, agree_bits: int, pairs: list, n: int,
+                       anchor_idx: int) -> tuple:
+    """The largest set of parts that all agree, for one detection/agreement pattern."""
+    detected = [i for i in range(n) if det_bits >> i & 1]
+    parent = {i: i for i in detected}
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for p, (i, j) in enumerate(pairs):
+        if agree_bits >> p & 1:
+            parent[root(i)] = root(j)
+
+    groups = {}
+    for i in detected:
+        groups.setdefault(root(i), []).append(i)
+    best = max(groups.values(), key=lambda g: (len(g), anchor_idx in g), default=[])
+    return tuple(best) if len(best) >= MIN_SUPPORT else ()
+
+
+def _anchor_weights(group: tuple, cumulative: np.ndarray, anchor_idx: int) -> np.ndarray:
+    """Weights that read the anchor's position off a group of parts.
+
+    The parts sit along the body at known distances, so fitting a straight line
+    through the group in that coordinate and evaluating it at the anchor gives
+    the anchor's position. With two parts this interpolates or extends the line;
+    with more it is a least-squares fit, which also damps localisation noise.
+    """
+    if anchor_idx in group:
+        return np.array([1.0 if i == anchor_idx else 0.0 for i in group])
+    design = np.stack([np.ones(len(group)), cumulative[list(group)]], axis=1)
+    return np.array([1.0, cumulative[anchor_idx]]) @ np.linalg.pinv(design)
+
+
+def body_positions(tracks: np.ndarray, node_names: list, cfg: dict,
+                   anchor_idx: Optional[int] = None,
+                   tolerance: float = TOLERANCE,
+                   expected: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Per frame and track: where the animal is, and how many parts agree on it.
+
+    Parts are grouped when the distance between them matches the labelled one.
+    The largest group wins, ties going to the group holding the anchor, and the
+    anchor's position is read off that group. When nothing agrees, a detected
+    anchor is used on its own, and a single detected part is used as a last
+    resort; both are reported with a support of 1 so they can be told apart.
+
+    Returns positions (frames, tracks, 2) with NaN where the animal has no
+    position, and support (frames, tracks) counting the agreeing parts.
+    """
+    ti = anchor_idx if anchor_idx is not None else resolve_anchor(node_names, cfg)
+    n_frames, n_tracks, n_nodes = tracks.shape[:3]
+    if expected is None:
+        expected, _ = expected_link_distances(node_names, cfg, tracks)
+    cumulative = expected[0].copy()
+
+    pairs = [(i, j) for i in range(n_nodes) for j in range(i + 1, n_nodes)]
+    detected = ~np.isnan(tracks[:, :, :, 0])
+    det_bits = np.zeros((n_frames, n_tracks), dtype=np.int64)
+    for i in range(n_nodes):
+        det_bits |= detected[:, :, i].astype(np.int64) << i
+
+    agree_bits = np.zeros((n_frames, n_tracks), dtype=np.int64)
+    for p, (i, j) in enumerate(pairs):
+        gap = np.linalg.norm(tracks[:, :, i, :] - tracks[:, :, j, :], axis=-1)
+        ok = np.abs(gap - expected[i, j]) <= tolerance * expected[i, j]
+        agree_bits |= np.where(np.isnan(gap), False, ok).astype(np.int64) << p
+
+    positions = np.full((n_frames, n_tracks, 2), np.nan, dtype=np.float32)
+    support = np.zeros((n_frames, n_tracks), dtype=np.int8)
+
+    # Frames sharing a detection/agreement pattern share an answer, and there
+    # are far fewer patterns than frames, so each one is solved once.
+    keys = det_bits | (agree_bits << n_nodes)
+    for key in np.unique(keys):
+        where = keys == key
+        group = _group_for_pattern(int(key) & ((1 << n_nodes) - 1),
+                                   int(key) >> n_nodes, pairs, n_nodes, ti)
+        if not group:
+            lone = [i for i in range(n_nodes) if int(key) >> i & 1]
+            if ti in lone:
+                lone = [ti]
+            elif len(lone) != 1:
+                continue      # parts that agree on nothing place no animal
+            positions[where] = tracks[:, :, lone[0], :][where]
+            support[where] = 1
+            continue
+        weights = _anchor_weights(group, cumulative, ti)
+        stacked = np.stack([tracks[:, :, i, :] for i in group], axis=-1)   # (F, T, 2, k)
+        positions[where] = (stacked @ weights)[where]
+        support[where] = len(group)
+
+    return positions, support
+
+
+def track_quality_report(positions: np.ndarray, support: np.ndarray,
+                         expected: np.ndarray, fps: float,
+                         track_names: Optional[list] = None) -> pd.DataFrame:
+    """Per-track coverage, and the faults that post-processing cannot repair.
+
+    Gaps are cheap: they are interpolated or held. What costs manual work is a
+    second track on an animal another track already holds, and a position that
+    jumps further than an animal can travel. Both are counted here so a session
+    can be judged without a separate study.
+    """
+    n_frames, n_tracks = positions.shape[:2]
+    body = float(expected[0, -1]) or 1.0
+    placed = ~np.isnan(positions[:, :, 0])
+
+    duplicate = np.zeros((n_frames, n_tracks), dtype=bool)
+    for a in range(n_tracks):
+        for b in range(a + 1, n_tracks):
+            both = placed[:, a] & placed[:, b]
+            close = np.zeros(n_frames, dtype=bool)
+            close[both] = np.linalg.norm(
+                positions[both, a, :] - positions[both, b, :], axis=-1) < 0.5 * body
+            duplicate[close, b] = True
+
+    rows = []
+    for t in range(n_tracks):
+        seen = placed[:, t]
+        idx = np.flatnonzero(seen)
+        steps = (np.linalg.norm(np.diff(positions[idx, t, :], axis=0), axis=-1)
+                 if len(idx) > 1 else np.zeros(0))
+        runs = np.diff(np.concatenate([[0], seen.astype(int), [0]]))
+        starts, ends = np.flatnonzero(runs == 1), np.flatnonzero(runs == -1)
+        lengths = ends - starts
+        rows.append({
+            "track": (track_names[t] if track_names and t < len(track_names) else f"track{t}"),
+            "frames_placed": int(seen.sum()),
+            "coverage": round(float(seen.mean()), 3),
+            "mean_parts_agreeing": round(float(support[seen, t].mean()), 2) if seen.any() else 0.0,
+            "heading_usable": round(float((support[:, t] >= 3).mean()), 3),
+            "anchor_only": int((support[:, t] == 1).sum()),
+            "pieces": int(len(lengths)),
+            "mean_piece_sec": round(float(lengths.mean() / fps), 2) if len(lengths) else 0.0,
+            "duplicate_frames": int(duplicate[:, t].sum()),
+            "jumps_over_2_bodies": int((steps > 2 * body).sum()),
+        })
+    return pd.DataFrame(rows)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Phase B: Chunk stitching (Hungarian on the body position at boundaries)
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -244,6 +457,7 @@ def stitch_chunks(
     max_animals: int = 8,
     max_link_dist: float = 150.0,
     anchor_idx: Optional[int] = None,
+    expected: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Merge chunk arrays, harmonising track IDs via Hungarian at boundaries.
 
@@ -254,6 +468,10 @@ def stitch_chunks(
     max_animals : hard cap on output tracks
     max_link_dist : px, max distance to accept a boundary match
     anchor_idx : node matched across boundaries; resolved if None
+    expected : labelled distances between parts. Given them, the boundary is
+        matched on each animal's body position, so an animal whose anchor is
+        hidden in that one frame still carries its identity across. Without
+        them the anchor is used alone, as before.
 
     Returns
     -------
@@ -264,6 +482,11 @@ def stitch_chunks(
 
     ti = anchor_idx if anchor_idx is not None else resolve_anchor(node_names, {})
 
+    def boundary(frame_slice):
+        if expected is None:
+            return frame_slice[0, :, ti, :]
+        return body_positions(frame_slice, node_names, {}, ti, expected=expected)[0][0]
+
     # Start with first chunk
     merged_chunks = [chunk_arrays[0]]
 
@@ -271,9 +494,9 @@ def stitch_chunks(
         prev = merged_chunks[-1]
         curr = chunk_arrays[i]
 
-        # Last frame of prev, first frame of curr — anchor positions
-        prev_pos = prev[-1, :, ti, :]  # (n_tracks_prev, 2)
-        curr_pos = curr[0, :, ti, :]   # (n_tracks_curr, 2)
+        # Last frame of prev, first frame of curr
+        prev_pos = boundary(prev[-1:])   # (n_tracks_prev, 2)
+        curr_pos = boundary(curr[:1])    # (n_tracks_curr, 2)
 
         # Build cost matrix
         prev_valid = ~np.isnan(prev_pos[:, 0])
@@ -332,12 +555,19 @@ def stitch_chunks(
 # Phase C: Global fragment linking
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _extract_fragments(tracks: np.ndarray, ti: int) -> list:
-    """Extract contiguous fragments per track."""
+def _extract_fragments(tracks: np.ndarray, ti: int,
+                       pos: Optional[np.ndarray] = None) -> list:
+    """Extract contiguous fragments per track.
+
+    A fragment runs while the animal has a position. With body positions given,
+    that means while any two parts agree, so frames where only the anchor was
+    hidden no longer cut a track in two.
+    """
     n_frames, n_tracks = tracks.shape[:2]
     frags = []
     for t in range(n_tracks):
-        valid = ~np.isnan(tracks[:, t, ti, 0])
+        valid = (~np.isnan(pos[:, t, 0]) if pos is not None
+                 else ~np.isnan(tracks[:, t, ti, 0]))
         if not valid.any():
             continue
         runs = np.diff(np.concatenate([[0], valid.astype(int), [0]]))
@@ -349,8 +579,13 @@ def _extract_fragments(tracks: np.ndarray, ti: int) -> list:
     return frags
 
 
-def _heading(tracks: np.ndarray, frag: dict, ti: int, end: bool = True) -> np.ndarray:
-    """Compute heading direction at fragment start or end."""
+def _heading(tracks: np.ndarray, frag: dict, ti: int, end: bool = True,
+             pos: Optional[np.ndarray] = None) -> np.ndarray:
+    """Compute heading direction at fragment start or end.
+
+    Follows the body position when given one, so a fragment whose anchor
+    flickers still has a direction to link on.
+    """
     t = frag["track"]
     if end:
         f1 = max(frag["start"], frag["end"] - 5)
@@ -358,11 +593,12 @@ def _heading(tracks: np.ndarray, frag: dict, ti: int, end: bool = True) -> np.nd
     else:
         f1 = frag["start"]
         f2 = min(frag["end"], frag["start"] + 5)
-    pos = tracks[f1:f2 + 1, t, ti, :]
-    valid = ~np.isnan(pos[:, 0])
+    window = (pos[f1:f2 + 1, t, :] if pos is not None
+              else tracks[f1:f2 + 1, t, ti, :])
+    valid = ~np.isnan(window[:, 0])
     if valid.sum() < 2:
         return np.array([0.0, 0.0])
-    pts = pos[valid]
+    pts = window[valid]
     d = pts[-1] - pts[0]
     n = np.linalg.norm(d)
     return d / n if n > 1e-6 else np.array([0.0, 0.0])
@@ -376,9 +612,15 @@ def global_stitch(
     heading_weight: float = 0.3,
     no_link_cost: float = 300.0,
     max_animals: int = 8,
+    pos: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Link fragments into max_animals consistent tracks."""
-    frags = _extract_fragments(tracks, ti)
+    """Link fragments into max_animals consistent tracks.
+
+    With body positions given, fragments break only where the animal has no
+    position at all, and the distance and heading costs follow the body rather
+    than the anchor alone.
+    """
+    frags = _extract_fragments(tracks, ti, pos)
     if not frags:
         return tracks
 
@@ -802,18 +1044,28 @@ def compute_basic_metrics(
     fps: float,
     freeze_thresh: float = 1.0,
     anchor_idx: Optional[int] = None,
+    positions: Optional[np.ndarray] = None,
+    support: Optional[np.ndarray] = None,
 ) -> pd.DataFrame:
-    """Compute per-frame anchor position, velocity and freezing."""
+    """Per-frame position, velocity and freezing for every animal.
+
+    Given body positions, an animal whose anchor is hidden or misplaced still
+    has a position, taken from the parts that agree, instead of a gap. The
+    `track{t}_parts` column records how many parts stood behind each position;
+    1 means a single part with nothing to check it against.
+    """
     ti = anchor_idx if anchor_idx is not None else resolve_anchor(node_names, {})
     n_frames, n_tracks = tracks.shape[:2]
+    if positions is None:
+        positions = tracks[:, :, ti, :]
     rows = []
 
     for f in range(n_frames):
         row = {"frame": f, "time_sec": f / fps}
         for t in range(n_tracks):
-            pos = tracks[f, t, ti, :]
+            pos = positions[f, t, :]
             if f > 0:
-                prev = tracks[f - 1, t, ti, :]
+                prev = positions[f - 1, t, :]
                 if not np.isnan(pos[0]) and not np.isnan(prev[0]):
                     vel = np.linalg.norm(pos - prev) * fps
                 else:
@@ -828,6 +1080,8 @@ def compute_basic_metrics(
                 1 if isinstance(vel, float) and not np.isnan(vel) and vel < freeze_thresh
                 else 0
             )
+            if support is not None:
+                row[f"track{t}_parts"] = int(support[f, t])
         rows.append(row)
 
     return pd.DataFrame(rows)
@@ -973,22 +1227,36 @@ def main():
         log.info(f"  {csv_path.name}: {arr.shape}")
 
     anchor_idx = resolve_anchor(node_names, cfg)
+    expected, geometry_source = expected_link_distances(node_names, cfg, chunk_arrays[0])
+    log.info(f"Body geometry from {geometry_source}")
 
     # ── Phase B: Stitch chunks ────────────────────────────────────────────
     log.info(f"Phase B: Stitching {len(chunk_arrays)} chunks")
     stitched = stitch_chunks(
-        chunk_arrays, node_names, max_animals, max_link_dist, anchor_idx,
+        chunk_arrays, node_names, max_animals, max_link_dist, anchor_idx, expected,
     )
     log.info(f"  Stitched shape: {stitched.shape}")
 
     # ── Phase C: Global fragment linking ──────────────────────────────────
     log.info("Phase C: Global fragment linking")
+    positions, support = body_positions(stitched, node_names, cfg, anchor_idx,
+                                        expected=expected)
+    log.info(f"  Placed {np.mean(~np.isnan(positions[:, :, 0])):.1%} of animal-frames, "
+             f"{np.mean(support >= 3):.1%} of them with a heading")
     stitched = global_stitch(
-        stitched, anchor_idx, max_stitch_gap, stitch_dist, heading_weight, no_link_cost, max_animals,
+        stitched, anchor_idx, max_stitch_gap, stitch_dist, heading_weight,
+        no_link_cost, max_animals, positions,
     )
 
     save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names)
     log.info("  Saved: stitched_shortened_tracks.h5")
+
+    # Linking reorders tracks, so the report is built from the final ones.
+    positions, support = body_positions(stitched, node_names, cfg, anchor_idx,
+                                        expected=expected)
+    quality = track_quality_report(positions, support, expected, fps, track_names)
+    quality.to_csv(sd / "track_quality.csv", index=False)
+    log.info("  Saved: track_quality.csv\n" + quality.to_string(index=False))
 
     if args.stage == "quality":
         log.info("Stage 'quality' complete — tracks are on the motion-shortened "
@@ -1031,8 +1299,11 @@ def _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
 
     # ── Metrics ───────────────────────────────────────────────────────────
     log.info("Computing per-frame metrics")
+    expected, _ = expected_link_distances(node_names, cfg, full)
+    positions, support = body_positions(full, node_names, cfg, anchor_idx,
+                                        expected=expected)
     metrics_df = compute_basic_metrics(full, node_names, fps, freeze_thresh,
-                                       anchor_idx)
+                                       anchor_idx, positions, support)
     metrics_df.to_csv(sd / "metrics_perframe.csv", index=False)
     log.info(f"  Saved: metrics_perframe.csv ({len(metrics_df)} rows)")
 
