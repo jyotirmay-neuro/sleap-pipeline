@@ -1,5 +1,6 @@
 import types
 from collections import deque
+from contextlib import contextmanager
 from typing import BinaryIO, Any, Dict, Optional, Union, Iterable
 from diplomat.predictors.fpe.sparse_storage import (
     ForwardBackwardData,
@@ -27,6 +28,10 @@ class LIFOCache:
         self._queue = deque()
         self._size = size
         self._debug = debug
+        # Entries leaving the cache are written back, since callers may have
+        # changed the objects they were handed. Readers that change nothing
+        # can turn this off (DiskBackedForwardBackwardData.reads_only).
+        self.write_back = True
 
     def get(self, index: int, backing: SettableSequence) -> Any:
         if index in self._data:
@@ -61,17 +66,23 @@ class LIFOCache:
         while len(self._queue) > amount:
             idx = self._queue.popleft()
             value, exp = self._data[idx]
-            try:
-                backing[idx] = value
-            except Exception as e:
-                if exp is not None:
-                    raise exp from e
-                else:
-                    raise
+            if self.write_back:
+                try:
+                    backing[idx] = value
+                except Exception as e:
+                    if exp is not None:
+                        raise exp from e
+                    else:
+                        raise
             del self._data[idx]
 
     def flush(self, backing: SettableSequence):
         self._clean_to(0, backing)
+
+    def discard(self):
+        """Drop every entry without writing it back."""
+        self._data.clear()
+        self._queue.clear()
 
     @property
     def size(self) -> int:
@@ -248,6 +259,25 @@ class DiskBackedForwardBackwardData(ForwardBackwardData):
         See :meth:`DiplomatFPEState.bulk_writes`.
         """
         return self._frames.bulk_writes()
+
+    @contextmanager
+    def reads_only(self):
+        """Read frames without writing them back.
+
+        Every frame read goes into the cache, and a frame leaving the cache is
+        written back to the file, compressed, one msync each, in case the
+        caller changed it. Picking the final poses from a freshly saved state
+        rewrote the whole file that way and took longer than the save. Frames
+        already waiting in the cache are written first; frames read inside the
+        block are dropped unwritten, so the block must not change them.
+        """
+        self._flush_cache()
+        self._cache.write_back = False
+        try:
+            yield self
+        finally:
+            self._cache.discard()
+            self._cache.write_back = True
 
     def _flush_cache(self):
         # Flush the cache, deleting any new entries...

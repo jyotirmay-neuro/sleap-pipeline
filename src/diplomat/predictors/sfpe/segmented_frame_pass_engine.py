@@ -522,13 +522,17 @@ class SegmentedFramePassEngine(Predictor):
 
         self._current_frame = 0
 
-    def get_frame_holder(self):
+    def get_frame_holder(self, shared: bool = True):
         """
         Retrieves the frame holder object that manages frame data storage and access.
 
         This method initializes and returns a DiskBackedForwardBackwardData object, which is responsible for holding
         the frames data. It sets up the necessary file object, shared memory, and manager for inter-process communication
         and data sharing. It also copies the original video data into a disk file for processing.
+
+        Parameters:
+            shared: Whether other processes will use the holder. If so, a manager lock guards every file access;
+                    a holder only this process uses skips that round trip to the manager on each chunk.
 
         Returns:
             DiskBackedForwardBackwardData: An object that holds and manages access to the frames data.
@@ -554,16 +558,19 @@ class SegmentedFramePassEngine(Predictor):
         with video_path.open("rb") as f:
             shutil.copyfileobj(f, self._file_obj)
 
-        ctx = PoolWithProgress.get_optimal_ctx()
-        if self._manager is None:
-            self._manager = ctx.Manager()
+        lock = None
+        if shared:
+            ctx = PoolWithProgress.get_optimal_ctx()
+            if self._manager is None:
+                self._manager = ctx.Manager()
+            lock = self._manager.RLock()
 
         _frame_holder = DiskBackedForwardBackwardData(
             self.num_frames,
             self._num_total_bp,
             self._file_obj,
             self.settings.memory_cache_size,
-            lock=self._manager.RLock(),
+            lock=lock,
             debug=self.settings.debug,
             is_new_file=True,
         )
@@ -1676,10 +1683,23 @@ class SegmentedFramePassEngine(Predictor):
         progress_bar.message("Selecting Maximums - SFPE")
 
         if self._restore_path is None and self.settings.storage_mode == "hybrid":
-            new_frame_holder = self.get_frame_holder()
+            # Passes are over: only this process touches the saved state.
+            new_frame_holder = self.get_frame_holder(shared=False)
             self._copy_to_disk(progress_bar, new_frame_holder)
             self._frame_holder = new_frame_holder
             self._frame_holder._frames.flush()
+
+            progress_bar.message("Selecting Maximums - SFPE")
+            # Picking maximums only reads frames; without reads_only every frame
+            # read back from the new file is written into it again.
+            with self._frame_holder.reads_only():
+                return self.get_maximums(
+                    self._frame_holder,
+                    self._segments,
+                    self._segment_bp_order,
+                    progress_bar,
+                    relaxed_radius=self.settings.relaxed_maximum_radius,
+                )
 
         return self.get_maximums(
             self._frame_holder,
