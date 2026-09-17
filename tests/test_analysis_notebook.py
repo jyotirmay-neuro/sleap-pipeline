@@ -7,6 +7,7 @@ face, so these build a session whose answers are known in advance — one animal
 facing the object, one facing away, one facing up the screen — and run every
 cell against it.
 """
+import importlib.util
 import json
 import subprocess
 import sys
@@ -213,3 +214,64 @@ def test_notebook_is_valid_json_and_has_no_stored_output(run):
     nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert all(not c.get("outputs") for c in nb["cells"] if c["cell_type"] == "code")
+
+
+# ── the notebook and post-processing must agree ──────────────────────────────
+
+def test_notebook_places_animals_exactly_as_post_processing(run):
+    """The notebook carries its own copy of the placement, so it can be run on
+    its own; this keeps the two copies from drifting apart. The frames are
+    deliberately messy: hidden parts, parts knocked off the body, and parts
+    swapped in from another animal."""
+    spec = importlib.util.spec_from_file_location("wf_post_for_drift",
+                                                  ROOT / "workflow_scripts" / "03_post_processing.py")
+    post = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(post)
+
+    rng = np.random.default_rng(7)
+    n_frames = 400
+    tracks = np.empty((n_frames, 3, 5, 2), dtype=np.float32)
+    for f in range(n_frames):
+        for a in range(3):
+            tracks[f, a] = _body((200.0 + 3 * f % 500, 150.0 + 250 * a), float(rng.uniform(-180, 180)))
+    hidden = rng.random((n_frames, 3, 5)) < 0.25
+    tracks[hidden] = np.nan
+    knocked = rng.random((n_frames, 3, 5)) < 0.10
+    tracks[knocked] += rng.uniform(15, 60, size=(int(knocked.sum()), 2)).astype(np.float32)
+    swapped = rng.random(n_frames) < 0.15
+    tracks[swapped, 0, 3:, :] = tracks[swapped, 1, 3:, :]
+
+    weights = [["c1", "c2", 16.2], ["c2", "c3", 14.8], ["c3", "c4", 15.5], ["c4", "c5", 14.7]]
+    expected_nb, cumulative_nb, _ = run["expected_distances"](NODES, weights, None)
+    pos_nb, _, support_nb = run["body_pose"](tracks, expected_nb, cumulative_nb, ANCHOR)
+
+    cfg = {"diplomat": {"predictor_settings": {"full_passes": [["CreateSkeleton", {"part_weights": weights}]]}}}
+    expected_03, _ = post.expected_link_distances(NODES, cfg)
+    pos_03, support_03 = post.body_positions(tracks, NODES, cfg, ANCHOR, expected=expected_03)
+
+    assert np.array_equal(support_nb, support_03)
+    np.testing.assert_allclose(pos_nb, pos_03, atol=1e-3, equal_nan=True)
+
+
+def test_the_heading_fan_measures_each_animal_against_the_target(run):
+    """The plot drawn to the sketch: one origin, the target along 0 degrees,
+    and each animal's arrow turned by how far its heading was from facing it."""
+    table = run["heading_vs_target"]
+
+    def deviation(target, track):
+        row = table[table["target"].str.contains(target) & (table["track"] == track)]
+        assert len(row) == 1
+        return float(row["mean_heading_vs_target_deg"].iloc[0])
+
+    assert deviation("shelter", "a0") == pytest.approx(0.0, abs=1.0)
+    # a1 faces left from (400, 600); the shelter lies 28.6 degrees above the
+    # horizontal to its right, so it faces 151.4 degrees away from it.
+    assert deviation("shelter", "a1") == pytest.approx(151.4, abs=0.5)
+    # a2 faces up the screen from its average position (359.5, 800); the
+    # shelter's centre (950, 300) lies 40.3 degrees above the horizontal from
+    # there, so the heading is 49.7 degrees anticlockwise of the target.
+    assert deviation("shelter", "a2") == pytest.approx(49.7, abs=0.5)
+
+    figure = run["FIGURES"]["mean_heading_vs_shelter_object"]
+    legend = [text.get_text() for text in figure.axes[0].get_legend().get_texts()]
+    assert any(label.startswith("a2: +50°") for label in legend)
