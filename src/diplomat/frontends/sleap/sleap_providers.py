@@ -439,14 +439,24 @@ class TopDownModelExtractor(SleapModelExtractor):
         confs, centroid_downscale = _run_model(
             self._centroid_model, orig_img, self._centroid_cfg, self._device
         )
-        crop_centers = _local_peak_estimation(
-            confs,
-            None,
-            centroid_downscale,
-            local_search_area=5,
-            threshold=self._peak_threshold,
-            integral_refinement=self._refinement_kernel_size,
-        )
+        if _on_gpu(self._device):
+            crop_centers = _local_peak_estimation_torch(
+                confs,
+                centroid_downscale,
+                local_search_area=5,
+                threshold=self._peak_threshold,
+                integral_refinement=self._refinement_kernel_size,
+                device=self._device,
+            )
+        else:
+            crop_centers = _local_peak_estimation(
+                confs,
+                None,
+                centroid_downscale,
+                local_search_area=5,
+                threshold=self._peak_threshold,
+                integral_refinement=self._refinement_kernel_size,
+            )
         # Deliberately allow more centroids than there are animals. DIPLOMAT
         # does not want one detection per animal - it wants a probability map
         # that Viterbi picks a path through, and it already caps cells itself
@@ -493,13 +503,16 @@ class TopDownModelExtractor(SleapModelExtractor):
             flat_crops,
         )
 
-        offsets = (
-            _create_integral_offsets(
+        if self._refinement_kernel_size <= 1:
+            offsets = None
+        elif _on_gpu(self._device):
+            offsets = _create_integral_offsets_torch(
+                canvas, inst_downscale, self._refinement_kernel_size, self._device
+            )
+        else:
+            offsets = _create_integral_offsets(
                 canvas, inst_downscale, self._refinement_kernel_size
             )
-            if self._refinement_kernel_size > 1
-            else None
-        )
         return _fix_conf_map(canvas), offsets, inst_downscale
 
 
@@ -755,6 +768,138 @@ def _create_integral_offsets(
         return np.nan_to_num(
             np.stack([x_moments, y_moments], axis=-1) / weights[..., None]
         )
+
+
+# ── GPU versions of the two costly post-processing steps ─────────────────────
+#
+# Only the neural networks used to run on the GPU. Their confidence maps came
+# back to the CPU, where refining peaks over every cell of a full-resolution
+# canvas took 78% of inference time and finding the peaks another 9%, with the
+# GPU idle. These are the same computations in torch, giving the same results
+# (to float32 rounding), and are used whenever the models run on a CUDA device.
+
+
+def _on_gpu(device) -> bool:
+    return str(device).startswith("cuda")
+
+
+@resolve_lazy_imports
+def _local_peak_estimation_torch(
+    img: np.ndarray,
+    stride: float,
+    local_search_area: int,
+    threshold: float,
+    integral_refinement: int,
+    device: str,
+):
+    """_local_peak_estimation computed on the GPU.
+
+    Keeps its rules exactly: a cell is a peak when it is the first maximum of
+    its zero-padded window and clears the threshold, and a refinement window is
+    centred on the peak cell. Peaks come back in the same order as numpy's
+    nonzero over (batch, row, column, part).
+    """
+    functional = torch.nn.functional
+    batch, height, width, parts = img.shape
+    x = (
+        torch.as_tensor(np.ascontiguousarray(img), device=device)
+        .permute(0, 3, 1, 2)
+        .reshape(batch * parts, 1, height, width)
+    )
+
+    pad = local_search_area - 1
+    h_pad = pad // 2
+    windows = functional.unfold(
+        functional.pad(x, (h_pad, pad - h_pad, h_pad, pad - h_pad)),
+        kernel_size=local_search_area,
+    )  # (batch * parts, k * k, height * width)
+    centre = (local_search_area * local_search_area - 1) // 2
+    is_peak = (windows.argmax(dim=1) == centre) & (
+        x.reshape(batch * parts, height * width) > threshold
+    )
+    del windows
+    plane, position = torch.nonzero(is_peak, as_tuple=True)
+
+    rb = (plane // parts).cpu().numpy().astype(np.int64)
+    rp = (plane % parts).cpu().numpy().astype(np.int64)
+    r_row = (position // width).cpu().numpy().astype(np.int64)
+    r_col = (position % width).cpu().numpy().astype(np.int64)
+    order = np.lexsort((rp, r_col, r_row, rb))
+
+    if len(rb) == 0:
+        empty = np.zeros(0, dtype=np.float32)
+        return (rb, empty, empty.copy(), rp)
+
+    if integral_refinement > 1:
+        if integral_refinement % 2 == 0:
+            integral_refinement += 1
+        half = (integral_refinement - 1) // 2
+        neighbourhoods = functional.unfold(
+            functional.pad(x, (half, half, half, half)), kernel_size=integral_refinement
+        )[plane, :, position]  # (peaks, k * k), rows first, as in the numpy version
+        kernel = torch.as_tensor(
+            _get_integral_offset_kernels(integral_refinement, stride, img.dtype).reshape(
+                3, integral_refinement * integral_refinement
+            ),
+            device=device,
+        )
+        moments = (neighbourhoods @ kernel.T).cpu().numpy()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            offsets_per_crop = np.nan_to_num(moments[:, :2] / moments[:, 2:])
+    else:
+        offsets_per_crop = np.zeros((len(rb), 2), dtype=np.float32)
+
+    rb, rp, r_row, r_col = rb[order], rp[order], r_row[order], r_col[order]
+    offsets_per_crop = offsets_per_crop[order]
+    true_row = (r_row + 0.5) * stride + offsets_per_crop[:, 1]
+    true_col = (r_col + 0.5) * stride + offsets_per_crop[:, 0]
+    return (rb, true_row, true_col, rp)
+
+
+@resolve_lazy_imports
+def _create_integral_offsets_torch(
+    probs: np.ndarray, stride: float, kernel_size: int, device: str
+) -> np.ndarray:
+    """_create_integral_offsets computed on the GPU: the same six 1-D correlations."""
+    functional = torch.nn.functional
+    if kernel_size % 2 == 0:
+        kernel_size += 1
+    half = (kernel_size - 1) // 2
+    batch, height, width, parts = probs.shape
+
+    x = (
+        torch.as_tensor(np.ascontiguousarray(probs), device=device)
+        .permute(0, 3, 1, 2)
+        .reshape(batch * parts, 1, height, width)
+    )
+    ramp = (torch.arange(kernel_size, device=device, dtype=x.dtype) - half) * stride
+    ones = torch.ones(kernel_size, device=device, dtype=x.dtype)
+
+    # torch's conv2d is a correlation, like scipy's correlate1d, and zero padding
+    # matches its mode="constant". Rows are the y axis, columns the x axis.
+    def along_rows(t, weights):
+        return functional.conv2d(t, weights.view(1, 1, -1, 1), padding=(half, 0))
+
+    def along_cols(t, weights):
+        return functional.conv2d(t, weights.view(1, 1, 1, -1), padding=(0, half))
+
+    row_summed = along_rows(x, ones)
+    col_summed = along_cols(x, ones)
+    weights = along_cols(row_summed, ones)
+    x_moments = along_cols(row_summed, ramp)
+    y_moments = along_rows(col_summed, ramp)
+    del row_summed, col_summed
+
+    offsets = torch.nan_to_num(
+        torch.stack([x_moments, y_moments], dim=-1) / weights.unsqueeze(-1)
+    )  # (batch * parts, 1, height, width, 2)
+    return (
+        offsets.reshape(batch, parts, height, width, 2)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+        .cpu()
+        .numpy()
+    )
 
 
 class PredictorExtractor:
