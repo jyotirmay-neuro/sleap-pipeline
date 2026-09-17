@@ -1,4 +1,5 @@
-from typing import Optional, Tuple, List
+import functools
+from typing import Optional, Tuple, List, Union
 from diplomat.utils.graph_ops import to_valid_graph
 from diplomat.utils.clustering import nn_chain, ClusteringMethod, get_components
 from diplomat.predictors.fpe import fpe_math
@@ -14,6 +15,13 @@ from diplomat.processing import ConfigSpec, ProgressBar, Config
 import numpy as np
 
 
+@functools.lru_cache(maxsize=4)
+def _cost_table_for(height: int, width: int) -> np.ndarray:
+    # Table is distances squared div in half,
+    # same as exponent of gaussian centered at 0, 0 with identity covariance matrix...
+    return fpe_math.get_func_table(height, width, lambda x, y: (x * x + y * y), False)
+
+
 class ClusterFrames(FramePass):
     """
     Breaks up each frame and separates it into a fixed number of frames, where each frame contains typically a single
@@ -23,19 +31,18 @@ class ClusterFrames(FramePass):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        # Table is distances squared div in half,
-        # same as exponent of gaussian centered at 0, 0 with identity covariance matrix...
-        self._cost_table = fpe_math.get_func_table(
-            self.height, self.width, lambda x, y: (x * x + y * y), False
-        )
+        self._cost_table = _cost_table_for(self.height, self.width)
 
         self._cluster_dict = {}
 
     def _get_frame(self, index: int):
+        # The cost table is a float64 array the size of the video, ~25 MB at
+        # 2198x1434. Every task used to carry it through the pool's queue, one
+        # pickle per frame; workers now build it once from its shape.
         return (
             list(self._frame_data.frames[index]),
             self._frame_data.metadata.num_outputs,
-            self._cost_table,
+            (self.height, self.width),
             1,
             self.config,
             ClusteringMethod[self.config.clustering_mode],
@@ -95,13 +102,16 @@ class ClusterFrames(FramePass):
         cls,
         frame_data: List[ForwardBackwardFrame],
         num_outputs: int,
-        cost_table: np.ndarray,
+        cost_table: Union[np.ndarray, Tuple[int, int]],
         cost_table_dscale: float,
         config: Config,
         clustering_mode: ClusteringMethod,
         cluster_method: str,
         progress_bar: Optional[ProgressBar] = None,
     ) -> List[ForwardBackwardFrame]:
+        if isinstance(cost_table, tuple):
+            cost_table = _cost_table_for(*cost_table)
+
         num_groups = len(frame_data) // num_outputs
         # PyCharm is dumb...
         clusters: List[Optional[List]] = [None] * num_groups
