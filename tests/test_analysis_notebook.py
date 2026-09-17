@@ -275,3 +275,64 @@ def test_the_heading_fan_measures_each_animal_against_the_target(run):
     figure = run["FIGURES"]["mean_heading_vs_shelter_object"]
     legend = [text.get_text() for text in figure.axes[0].get_legend().get_texts()]
     assert any(label.startswith("a2: +50°") for label in legend)
+
+
+# ── where each position came from (03 writes position_source) ────────────────
+
+@pytest.fixture(scope="module")
+def session_with_sources(session, tmp_path_factory):
+    """The same session, plus the record 03 now writes beside the tracks."""
+    import shutil
+
+    copy = tmp_path_factory.mktemp("sourced") / "session_analysed"
+    shutil.copytree(session, copy)
+    with h5py.File(copy / "full_length_tracks.h5", "r+") as fh:
+        n_frames, n_animals = fh["tracks"].shape[:2]
+        source = np.full((n_frames, n_animals), 1, dtype=np.uint8)   # tracked
+        source[40:60, 0] = 2                                         # interpolated
+        source[80:100, 1] = 3                                        # held
+        source[:10, 2] = 0                                           # missing
+        fh.create_dataset("position_source", data=source)
+    return copy
+
+
+@pytest.fixture(scope="module")
+def run_with_sources(session_with_sources):
+    import matplotlib
+    matplotlib.use("Agg")
+
+    cells = [c for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+             if c["cell_type"] == "code"]
+    namespace = {"display": lambda *a, **k: None, "__name__": "__notebook__"}
+    here = Path.cwd()
+    try:
+        import os
+        os.chdir(session_with_sources)
+        for i, cell in enumerate(cells):
+            source = "".join(line for line in cell["source"]
+                             if not line.strip().startswith("%"))
+            try:
+                exec(compile(source, f"<cell {i}>", "exec"), namespace)
+            except Exception as exc:       # pragma: no cover - failure detail
+                pytest.fail(f"cell {i} raised {type(exc).__name__}: {exc}\n{source[:400]}")
+    finally:
+        os.chdir(here)
+    return namespace
+
+
+def test_tracked_frames_are_known_when_the_record_is_there(run_with_sources):
+    tracked = run_with_sources["tracked_mask"]
+    assert not tracked(0)[40:60].any()          # interpolated
+    assert not tracked(1)[80:100].any()         # held
+    assert not tracked(2)[:10].any()            # missing
+    assert tracked(0)[:40].all() and tracked(1)[:80].all()
+
+
+def test_the_breakdown_figure_is_produced(run_with_sources):
+    assert "position_sources" in run_with_sources["FIGURES"]
+
+
+def test_without_the_record_everything_counts_as_tracked(run):
+    assert run["SOURCE"] is None
+    assert run["tracked_mask"](0).all()
+    assert "position_sources" not in run["FIGURES"]

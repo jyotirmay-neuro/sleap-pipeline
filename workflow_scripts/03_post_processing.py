@@ -77,6 +77,13 @@ except ImportError:
     FFMPEG = "ffmpeg"
 
 
+# Where an animal's position in a frame came from. Saved beside the tracks so
+# readers can separate what tracking saw from what this script filled in.
+MISSING, TRACKED, INTERPOLATED, HELD = 0, 1, 2, 3
+SOURCE_CODES = {"missing": MISSING, "tracked": TRACKED,
+                "interpolated": INTERPOLATED, "held": HELD}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Config
 # ══════════════════════════════════════════════════════════════════════════════
@@ -856,12 +863,21 @@ def reconstruct_full_timeline(
     short_to_orig: dict,
     total_orig_frames: int,
     max_interp_frames: int = 15,
-) -> np.ndarray:
+) -> Tuple[np.ndarray, np.ndarray]:
     """Expand motion-shortened tracks back to original timeline.
 
     1. Place shortened frames at their original positions
     2. Forward-fill removed frames (animal hasn't moved)
     3. Linear interpolation for interior NaN gaps ≤ max_interp_frames
+
+    Returns the tracks and, beside them, where each animal's position in each
+    frame came from (see SOURCE_CODES): TRACKED where tracking placed it,
+    INTERPOLATED where a short gap was filled between neighbouring positions,
+    HELD where the last position was carried forward (the frames motion
+    detection removed, and gaps too long to interpolate), and MISSING where
+    there is no position at all. Everything downstream reads positions the same
+    way, but a plot or a number that should only count what was really seen
+    needs to tell them apart.
     """
     n_tracks, n_nodes = short_tracks.shape[1], short_tracks.shape[2]
     full = np.full((total_orig_frames, n_tracks, n_nodes, 2), np.nan, dtype=np.float32)
@@ -870,11 +886,14 @@ def reconstruct_full_timeline(
         if short_idx < short_tracks.shape[0] and orig_idx < total_orig_frames:
             full[orig_idx] = short_tracks[short_idx]
 
+    placed = _has_position(full)
+
     # Interpolate BEFORE forward-filling. Filling first leaves no interior
     # NaNs, so the interpolation below never ran and max_interp_frames was dead
     # configuration: every gap became a held position, reading as zero velocity
     # through the gap and then one large jump.
     _interpolate_gaps_rigid(full, max_interp_frames)
+    interpolated = _has_position(full) & ~placed
 
     # Forward-fill the rest: frames motion detection removed, where nothing
     # moved by definition, plus gaps too long to interpolate.
@@ -886,7 +905,15 @@ def reconstruct_full_timeline(
         missing = np.isnan(frame[:, :, 0])
         full[f][missing] = last_valid[missing]
 
-    return full
+    source = np.where(placed, TRACKED,
+                      np.where(interpolated, INTERPOLATED,
+                               np.where(_has_position(full), HELD, MISSING)))
+    return full, source.astype(np.uint8)
+
+
+def _has_position(tracks: np.ndarray) -> np.ndarray:
+    """Frames and animals with at least one part placed, as (frames, animals)."""
+    return np.any(~np.isnan(tracks[:, :, :, 0]), axis=2)
 
 
 def _rotate_offsets(offsets, angle):
@@ -1184,13 +1211,24 @@ def compute_basic_metrics(
 # HDF5 I/O
 # ══════════════════════════════════════════════════════════════════════════════
 
-def save_h5(path: Path, tracks: np.ndarray, node_names: list, track_names: list = None):
-    """Save tracks to HDF5 in standard format."""
+def save_h5(path: Path, tracks: np.ndarray, node_names: list, track_names: list = None,
+            source: Optional[np.ndarray] = None):
+    """Save tracks to HDF5 in standard format.
+
+    ``source`` is the (frames, animals) record of where each position came
+    from, saved as ``position_source`` with the codes in its ``codes``
+    attribute, so readers can separate what was tracked from what was filled.
+    """
     with h5py.File(path, "w") as f:
         f.create_dataset("tracks", data=tracks, compression="gzip")
         f.create_dataset("node_names", data=np.array(node_names, dtype="S"))
         if track_names:
             f.create_dataset("track_names", data=np.array(track_names, dtype="S"))
+        if source is not None:
+            ds = f.create_dataset("position_source", data=source.astype(np.uint8),
+                                  compression="gzip")
+            ds.attrs["codes"] = np.array(
+                [f"{code}={name}" for name, code in SOURCE_CODES.items()], dtype="S")
 
 
 def load_h5(path: Path):
@@ -1342,7 +1380,8 @@ def main():
         no_link_cost, max_animals, positions,
     )
 
-    save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names)
+    save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names,
+            np.where(_has_position(stitched), TRACKED, MISSING).astype(np.uint8))
     log.info("  Saved: stitched_shortened_tracks.h5")
 
     # Linking reorders tracks, so the report is built from the final ones.
@@ -1380,16 +1419,23 @@ def _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
     if not remaps:
         log.warning("No frame_remap CSVs found — skipping expansion")
         full = stitched
+        source = np.where(_has_position(full), TRACKED, MISSING).astype(np.uint8)
     else:
         chunk_frames = [arr.shape[0] for arr in chunk_arrays]
         short_to_orig = _build_short_to_orig(remaps, chunk_frames)
         total_frames = _get_total_orig_frames(sd)
         if total_frames == 0:
             total_frames = max(short_to_orig.values()) + 1 if short_to_orig else stitched.shape[0]
-        full = reconstruct_full_timeline(stitched, short_to_orig, total_frames, max_interp)
+        full, source = reconstruct_full_timeline(stitched, short_to_orig, total_frames,
+                                                 max_interp)
 
-    save_h5(sd / "full_length_tracks.h5", full, node_names, track_names)
+    save_h5(sd / "full_length_tracks.h5", full, node_names, track_names, source)
     log.info(f"  Saved: full_length_tracks.h5 — shape {full.shape}")
+    placed = source.size - int(np.sum(source == MISSING))
+    if placed:
+        log.info("  Positions: "
+                 + ", ".join(f"{name} {100 * int(np.sum(source == code)) / source.size:.0f}%"
+                             for name, code in SOURCE_CODES.items()))
 
     # ── Metrics ───────────────────────────────────────────────────────────
     log.info("Computing per-frame metrics")
