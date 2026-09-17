@@ -50,6 +50,7 @@ Usage
 import torchvision  # noqa: F401  (must precede any tensorflow import)
 
 import argparse
+import json
 import logging
 import os
 import shutil
@@ -120,43 +121,114 @@ def _validate_model_dir(name: str, model_dir: Path) -> None:
 DIPUI_BYTES_PER_FRAME = 330_000
 
 
+AWAITING = "awaiting-collection"   # tracked, but the state file is still to be moved
+
+
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-    except (ProcessLookupError, ValueError):
+    except (ProcessLookupError, ValueError, OverflowError):
         return False
     except PermissionError:
         return True
     return True
 
 
-def _claim_state_file(dipui_path: Path) -> Optional[Path]:
-    """Take this chunk's state file, or None when another live run holds it.
+def _process_start(pid: int) -> Optional[int]:
+    """When a process started, in clock ticks since boot; None where unknown.
 
-    Two runs of the same session would otherwise write one file: the second
-    deletes the first's, the first keeps writing to an unlinked inode, and both
-    end with nothing to correct.
+    A PID alone is not an identity: once a run has died its number can be handed
+    to an unrelated process, which would then look like the run still going.
     """
-    lock = dipui_path.with_name(dipui_path.name + ".lock")
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _lock_path(dipui_path: Path) -> Path:
+    return dipui_path.with_name(dipui_path.name + ".lock")
+
+
+def _state_file_path(chunk: Path, out_csv: Path, dipui_dir: Optional[Path]) -> Path:
+    """Where this chunk's correction state is written while it tracks.
+
+    Every session names its chunks the same way, so a shared directory needs
+    the session in the file name: two sessions tracking at once would otherwise
+    write their state into one file and corrupt each other.
+    """
+    if not dipui_dir:
+        return chunk.with_suffix(".dipui")
+    session_name = out_csv.resolve().parent.parent.name
+    return Path(dipui_dir) / f"{session_name}__{chunk.stem}.dipui"
+
+
+def _read_claim(lock: Path) -> dict:
+    try:
+        text = lock.read_text().strip()
+    except OSError:
+        return {}
+    if text.isdigit():                  # claims written before they carried more
+        return {"pid": int(text)}
+    try:
+        claim = json.loads(text)
+    except ValueError:
+        return {}
+    return claim if isinstance(claim, dict) else {}
+
+
+def _claim_is_held(claim: dict) -> bool:
+    """Whether a claim still stands: a live run writing, or a state file awaiting its move."""
+    if claim.get("state") == AWAITING:
+        return True
+    pid = claim.get("pid")
+    if not isinstance(pid, int) or not _pid_alive(pid):
+        return False
+    started = claim.get("started")
+    return started is None or _process_start(pid) in (None, started)
+
+
+def _write_claim(lock: Path, claim: dict, exclusive: bool) -> bool:
+    data = json.dumps(claim).encode()
+    if not exclusive:
+        staging = lock.with_name(f"{lock.name}.{os.getpid()}")
+        staging.write_bytes(data)
+        staging.replace(lock)
+        return True
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    return True
+
+
+def _claim_state_file(dipui_path: Path, expected_bytes: int = 0) -> Optional[Path]:
+    """Take this chunk's state file, or None when a run or a pending move holds it.
+
+    Two runs of the same session would otherwise share one file: the second
+    removes or truncates the first's, and both end with nothing to correct. The
+    claim records the process and when it started, so the claim of a run that
+    is gone is cleared even if its PID has since been reused; and the space its
+    state file will need, so runs starting together reserve it between them.
+    """
+    lock = _lock_path(dipui_path)
+    claim = {"pid": os.getpid(), "started": _process_start(os.getpid()),
+             "bytes": int(expected_bytes), "state": "tracking"}
     for attempt in (1, 2):
-        try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
+        if _write_claim(lock, claim, exclusive=True):
             return lock
-        except FileExistsError:
-            if attempt == 2:
-                return None
-            holder = ""
-            try:
-                holder = lock.read_text().strip()
-            except OSError:
-                pass
-            if holder.isdigit() and _pid_alive(int(holder)):
-                return None
-            log.warning(f"  clearing a lock left by run {holder or '?'} on {dipui_path.name}")
-            lock.unlink(missing_ok=True)
-            dipui_path.unlink(missing_ok=True)
+        held = _read_claim(lock)
+        if attempt == 2 or _claim_is_held(held):
+            return None
+        log.warning(f"  clearing the claim of a run that is gone "
+                    f"(pid {held.get('pid', '?')}) on {dipui_path.name}")
+        lock.unlink(missing_ok=True)
+        dipui_path.unlink(missing_ok=True)
     return None
 
 
@@ -173,26 +245,102 @@ def _state_file_bytes(chunk: Path) -> int:
     return video + frames * DIPUI_BYTES_PER_FRAME
 
 
-def _sweep_state_files(dipui_dir: Path, session_name: str) -> None:
-    """Drop this session's state files that no live run is holding.
+def _reserved_bytes(dipui_dir: Path) -> int:
+    """Space that runs still tracking have claimed here but not yet written.
 
-    A chunk that crashed or was killed leaves its state behind — tens of GB for
-    a long session — and nothing else ever reclaims it.
+    Each run checks free space before it starts, so without this two sessions
+    starting together would both see room for one and both fail, hours later,
+    when hybrid storage finally writes their state.
     """
-    for stranded in sorted(dipui_dir.glob(f"{session_name}__*.dipui")):
-        lock = stranded.with_name(stranded.name + ".lock")
-        if lock.exists():
-            holder = ""
-            try:
-                holder = lock.read_text().strip()
-            except OSError:
-                pass
-            if holder.isdigit() and _pid_alive(int(holder)):
-                continue
-            lock.unlink(missing_ok=True)
-        size = stranded.stat().st_size
-        stranded.unlink(missing_ok=True)
-        log.info(f"  reclaimed {size / 1e9:.1f} GB from an unfinished run: {stranded.name}")
+    reserved = 0
+    for lock in dipui_dir.glob("*.dipui.lock"):
+        claim = _read_claim(lock)
+        if claim.get("state") != "tracking" or not _claim_is_held(claim):
+            continue
+        state = lock.with_name(lock.name[: -len(".lock")])
+        written = state.stat().st_size if state.exists() else 0
+        reserved += max(int(claim.get("bytes", 0)) - written, 0)
+    return reserved
+
+
+def _sweep_state_files(dipui_dir: Path) -> None:
+    """Reclaim state files nothing holds, left by runs that crashed or were killed.
+
+    They run to tens of GB for a long session and nothing else reclaims them.
+    Every session's are swept, not just this one's: one session that died would
+    otherwise starve the rest of the disk. A state file whose run is still
+    writing, or whose move beside its predictions failed and awaits a retry, is
+    left alone.
+    """
+    for state in sorted(dipui_dir.glob("*.dipui")):
+        lock = _lock_path(state)
+        claim = _read_claim(lock) if lock.exists() else {}
+        if claim and _claim_is_held(claim):
+            if claim.get("state") == AWAITING:
+                log.warning(f"  {state.name} is still waiting to be moved beside its "
+                            f"predictions; re-run its session to retry the move")
+            continue
+        size = state.stat().st_size
+        state.unlink(missing_ok=True)
+        lock.unlink(missing_ok=True)
+        log.info(f"  reclaimed {size / 1e9:.1f} GB left by a run that did not finish: {state.name}")
+
+
+def _video_dirs(chunk: Path) -> List[Path]:
+    """Where DIPLOMAT puts its output for this chunk.
+
+    It resolves the video path before deciding where to write, so when the
+    chunk is a symlink its output lands next to the *real* file, not next to
+    the link. Look in both places.
+    """
+    dirs = [chunk.parent]
+    real_parent = chunk.resolve().parent
+    if real_parent != chunk.parent:
+        dirs.append(real_parent)
+    return dirs
+
+
+def _collect_state_file(chunk: Path, out_csv: Path, dipui_path: Optional[Path],
+                        started_at: Optional[float] = None) -> bool:
+    """Move the correction state beside the predictions; True if it is there now.
+
+    SegmentedFramePassEngine only writes one when it is backed by disk, so with
+    `storage_mode: memory` there is nothing to move.
+    """
+    target = out_csv.with_suffix(".dipui")
+    candidates = [dipui_path] if dipui_path else []
+    for d in _video_dirs(chunk):
+        candidates += sorted(d.glob(f"{chunk.stem}*.dipui"))
+
+    for found in candidates:
+        if found is None or not found.exists():
+            continue
+        # An abandoned state file from an earlier attempt is not this run's:
+        # moving it next to the fresh predictions would put the correction UI
+        # on tracks that no longer exist.
+        if started_at is not None and found.stat().st_mtime < started_at - 60:
+            log.warning(f"  ignoring {found}: older than this run, so not its state file")
+            continue
+        size = found.stat().st_size
+        # It lives on another disk, so this copies rather than renames, and a
+        # copy that dies part-way would otherwise leave a truncated file that
+        # looks complete. Land it under a working name and swap it in.
+        staging = target.with_name(target.name + ".partial")
+        try:
+            staging.unlink(missing_ok=True)
+            shutil.move(str(found), str(staging))
+            if staging.stat().st_size != size:
+                raise OSError(f"only {staging.stat().st_size} of {size} bytes arrived")
+            staging.replace(target)
+            log.info(f"  kept dipui: {target.name} ({size / 1e9:.1f} GB)")
+            return True
+        except OSError as e:
+            staging.unlink(missing_ok=True)
+            log.error(f"  could not move the correction state from {found}: {e}")
+            log.error("  the tracking output is unaffected; the state file stays where it "
+                      "is, and re-running this session retries the move")
+            return False
+    return False
 
 
 def _collect_outputs(chunk: Path, out_csv: Path,
@@ -201,17 +349,11 @@ def _collect_outputs(chunk: Path, out_csv: Path,
     """Move DIPLOMAT's output next to the other predictions, under our name.
 
     DIPLOMAT writes `<video>.diplomat_<Predictor><suffix>.csv` beside the video.
-    Returns True if a CSV was found and moved.
+    Returns True if a CSV was found and moved; the correction state is moved
+    too when there is one (see _collect_state_file).
     """
     out_csv.parent.mkdir(parents=True, exist_ok=True)
-
-    # DIPLOMAT resolves the video path before deciding where to write, so when
-    # the chunk is a symlink its output lands next to the *real* file, not next
-    # to the link. Look in both places.
-    search_dirs = [chunk.parent]
-    real_parent = chunk.resolve().parent
-    if real_parent != chunk.parent:
-        search_dirs.append(real_parent)
+    search_dirs = _video_dirs(chunk)
 
     produced = []
     for d in search_dirs:
@@ -232,43 +374,19 @@ def _collect_outputs(chunk: Path, out_csv: Path,
     shutil.move(str(produced[-1]), str(out_csv))
     log.info(f"  wrote: {out_csv}")
 
-    # Keep the .dipui alongside it so `diplomat interact` can reopen the run.
-    # SegmentedFramePassEngine only writes one when it is backed by disk, so
-    # with `storage_mode: memory` there is nothing to move and this is a no-op.
-    target = out_csv.with_suffix(".dipui")
-    candidates = [dipui_path] if dipui_path else []
-    for d in search_dirs:
-        candidates += sorted(d.glob(f"{chunk.stem}*.dipui"))
-
-    for found in candidates:
-        if found is None or not found.exists():
-            continue
-        # An abandoned state file from an earlier attempt is not this run's:
-        # moving it next to the fresh predictions would put the correction UI
-        # on tracks that no longer exist.
-        if started_at is not None and found.stat().st_mtime < started_at - 60:
-            log.warning(f"  ignoring {found}: older than this run, so not its state file")
-            continue
-        size = found.stat().st_size
-        # It now lives on another disk, so this copies rather than renames, and
-        # a copy that dies part-way would otherwise leave a truncated file that
-        # looks complete. Land it under a working name and swap it in.
-        staging = target.with_name(target.name + ".partial")
-        try:
-            staging.unlink(missing_ok=True)
-            shutil.move(str(found), str(staging))
-            if staging.stat().st_size != size:
-                raise OSError(f"only {staging.stat().st_size} of {size} bytes arrived")
-            staging.replace(target)
-            log.info(f"  kept dipui: {target.name} ({size / 1e9:.1f} GB)")
-        except OSError as e:
-            staging.unlink(missing_ok=True)
-            log.error(f"  could not keep the correction state from {found}: {e}")
-            log.error("  the tracking output above is unaffected, but `diplomat interact` "
-                      "will not open this chunk")
-        break
-
+    _collect_state_file(chunk, out_csv, dipui_path, started_at)
     return True
+
+
+def _retry_state_move(chunk: Path, out_csv: Path, dipui_dir: Optional[Path]) -> None:
+    """Finish moving a chunk's correction state whose earlier move failed."""
+    dipui_path = _state_file_path(chunk, out_csv, dipui_dir)
+    lock = _lock_path(dipui_path)
+    if _read_claim(lock).get("state") != AWAITING or not dipui_path.exists():
+        return
+    log.info(f"  retrying the move of its correction state from {dipui_path}")
+    if _collect_state_file(chunk, out_csv, dipui_path):
+        lock.unlink(missing_ok=True)
 
 
 def _track_chunk(
@@ -296,17 +414,7 @@ def _track_chunk(
     # writes, which on a spinning disk took longer than the tracking itself.
     # `dipui_dir` puts it on a fast disk; it is moved next to the predictions
     # afterwards, where `diplomat interact` looks for it.
-    # Every session names its chunks the same way, so a shared directory needs
-    # the session in the file name: two sessions tracking at once would
-    # otherwise write their state into one file and corrupt each other.
-    session_name = out_csv.resolve().parent.parent.name
-    dipui_path = (Path(dipui_dir) / f"{session_name}__{chunk.stem}.dipui" if dipui_dir
-                  else chunk.with_suffix(".dipui"))
-    if dipui_path.exists():
-        # SFPE timestamps a new file rather than overwriting, so the abandoned
-        # state of a failed run would sit there filling the disk.
-        log.info(f"  removing the .dipui of an earlier run: {dipui_path}")
-        dipui_path.unlink()
+    dipui_path = _state_file_path(chunk, out_csv, dipui_dir)
     settings["dipui_file"] = str(dipui_path)
 
     if str(settings.get("storage_mode", "hybrid")).lower() == "memory":
@@ -315,11 +423,22 @@ def _track_chunk(
             "cannot be opened later with `diplomat interact`. Use 'hybrid' or "
             "'disk' if you want to correct these tracks.")
 
-    lock = _claim_state_file(dipui_path) if dipui_dir else None
-    if dipui_dir and lock is None:
-        log.error(f"  another run is already writing {dipui_path.name}; skipping {chunk.name}")
+    # Claim the state file before touching it, so a run still writing it cannot
+    # have it removed underneath — on the fast disk or beside the video.
+    lock = _claim_state_file(dipui_path, _state_file_bytes(chunk))
+    if lock is None:
+        held = _read_claim(_lock_path(dipui_path))
+        why = ("its state from an earlier run is still waiting to be moved"
+               if held.get("state") == AWAITING else "another run is writing it")
+        log.error(f"  skipping {chunk.name}: {dipui_path.name} is held ({why})")
         return False
+    if dipui_path.exists():
+        # Left by a run that is gone. SFPE opens this path for writing and would
+        # truncate it anyway; removing it first frees the space before it's needed.
+        log.info(f"  removing the state file of an earlier run: {dipui_path}")
+        dipui_path.unlink()
 
+    moved_csv = False
     t_start, started_at = time.monotonic(), time.time()
     try:
         try:
@@ -341,11 +460,18 @@ def _track_chunk(
             return False
 
         log.info(f"  {chunk.name} tracked in {time.monotonic() - t_start:.0f}s")
-        return _collect_outputs(chunk, out_csv, dipui_path, started_at)
+        moved_csv = _collect_outputs(chunk, out_csv, dipui_path, started_at)
+        return moved_csv
     finally:
-        # Held until the state file has been collected, so nothing else can
-        # delete it in between.
-        if lock is not None:
+        # Held until the state file has been collected, so nothing can remove it
+        # in between. If this run produced predictions but its state could not
+        # be moved beside them, keep the file and mark the claim: the sweep
+        # leaves it alone, and the next run of this session retries the move.
+        if moved_csv and dipui_path.exists():
+            _write_claim(lock, {**_read_claim(lock), "state": AWAITING,
+                                "target": str(out_csv.with_suffix(".dipui"))},
+                         exclusive=False)
+        else:
             lock.unlink(missing_ok=True)
 
 
@@ -467,7 +593,7 @@ def main():
         same_disk = dipui_dir.stat().st_dev == args.session_dir.stat().st_dev
         log.info(f"Dipui dir: {dipui_dir}  ({free / 1e9:.0f} GB free)"
                  + ("  — same disk as the session, so nothing is gained" if same_disk else ""))
-        _sweep_state_files(dipui_dir, args.session_dir.resolve().name)
+        _sweep_state_files(dipui_dir)
 
     log.info(f"\nSession:   {args.session_dir}")
     log.info(f"Chunks:    {len(chunks)}")
@@ -480,6 +606,7 @@ def main():
         out_csv = out_dir / f"{chunk.stem}.csv"
         if out_csv.exists() and not args.force:
             log.info(f"  SKIP {chunk.name} (output exists, use --force to redo)")
+            _retry_state_move(chunk, out_csv, dipui_dir)
             continue
         log.info(f"\n{'=' * 60}\nProcessing: {chunk.name}")
 
@@ -487,14 +614,17 @@ def main():
         # tracked, so running out of room there throws away the whole chunk
         # after all of its GPU time.
         needed = _state_file_bytes(chunk)
-        short = [(what, place, shutil.disk_usage(place).free)
-                 for what, place in (("state file", dipui_dir or chunk.parent),
-                                     ("predictions", out_dir))
-                 if shutil.disk_usage(place).free < needed * 1.15]
+        short = []
+        for what, place in (("state file", Path(dipui_dir or chunk.parent)),
+                            ("predictions", out_dir)):
+            # Space that runs still tracking have claimed there counts as taken.
+            spare = shutil.disk_usage(place).free - _reserved_bytes(place)
+            if spare < needed * 1.15:
+                short.append((what, place, spare))
         if short:
-            for what, place, free in short:
+            for what, place, spare in short:
                 log.error(f"  SKIP {chunk.name}: needs about {needed / 1e9:.0f} GB for the "
-                          f"{what} on {place}, which has {free / 1e9:.0f} GB free")
+                          f"{what} on {place}, which has {spare / 1e9:.0f} GB to spare")
             failed.append(chunk.name)
             continue
 
