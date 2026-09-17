@@ -274,22 +274,34 @@ class SparseTrackingData:
         )
 
         width, height = track_data.get_frame_width(), track_data.get_frame_height()
-        y, x = np.nonzero(track_data.get_prob_table(frame, bodypart) > threshold)
 
-        if len(y) == 0:
-            new_sparse_data.pack(None, None, None)
-            return new_sparse_data
+        # Tracking data kept on a GPU hands over just the cells above the
+        # threshold, in the order and at the precision the lines below produce.
+        cells_above = getattr(track_data, "cells_above", None)
+        cells = cells_above(frame, bodypart, threshold) if cells_above else None
 
-        if track_data.get_offset_map() is None:
-            x_off, y_off = np.zeros(x.shape, dtype=np.float32), np.zeros(
-                y.shape, dtype=np.float32
-            )
+        if cells is not None:
+            y, x, probs, x_off, y_off = cells
+            if len(y) == 0:
+                new_sparse_data.pack(None, None, None)
+                return new_sparse_data
         else:
-            x_off, y_off = np.transpose(
-                track_data.get_offset_map()[frame, y, x, bodypart]
-            )
+            y, x = np.nonzero(track_data.get_prob_table(frame, bodypart) > threshold)
 
-        probs = track_data.get_prob_table(frame, bodypart)[y, x]
+            if len(y) == 0:
+                new_sparse_data.pack(None, None, None)
+                return new_sparse_data
+
+            if track_data.get_offset_map() is None:
+                x_off, y_off = np.zeros(x.shape, dtype=np.float32), np.zeros(
+                    y.shape, dtype=np.float32
+                )
+            else:
+                x_off, y_off = np.transpose(
+                    track_data.get_offset_map()[frame, y, x, bodypart]
+                )
+
+            probs = track_data.get_prob_table(frame, bodypart)[y, x]
 
         if mode == SparseModes.UPSCALE:
             ds = track_data.get_down_scaling()

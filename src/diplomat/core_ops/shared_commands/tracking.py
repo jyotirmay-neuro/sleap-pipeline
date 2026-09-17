@@ -179,13 +179,14 @@ def _analyze_frame_store(
                             )
 
                             # Fix the batch to only have what is needed...
-                            batch.set_source_map(
-                                batch.get_source_map()[:, :, :, idx_to_keep]
-                            )
-                            if batch.get_offset_map() is not None:
-                                batch.set_offset_map(
-                                    batch.get_offset_map()[:, :, :, idx_to_keep]
+                            if not _keeps_every_part(batch, idx_to_keep):
+                                batch.set_source_map(
+                                    batch.get_source_map()[:, :, :, idx_to_keep]
                                 )
+                                if batch.get_offset_map() is not None:
+                                    batch.set_offset_map(
+                                        batch.get_offset_map()[:, :, :, idx_to_keep]
+                                    )
 
                             pose = pred.on_frames(batch)
                             if pose is not None:
@@ -342,13 +343,14 @@ def _analyze_single_video(
 
                         batch = model(buffer[:frm_count])
                         # Fix the batch to only have what is needed (remove filtered body parts)...
-                        batch.set_source_map(
-                            batch.get_source_map()[:, :, :, idx_to_keep]
-                        )
-                        if batch.get_offset_map() is not None:
-                            batch.set_offset_map(
-                                batch.get_offset_map()[:, :, :, idx_to_keep]
+                        if not _keeps_every_part(batch, idx_to_keep):
+                            batch.set_source_map(
+                                batch.get_source_map()[:, :, :, idx_to_keep]
                             )
+                            if batch.get_offset_map() is not None:
+                                batch.set_offset_map(
+                                    batch.get_offset_map()[:, :, :, idx_to_keep]
+                                )
 
                         pose = pred.on_frames(batch)
                         if pose is not None:
@@ -382,6 +384,15 @@ def _analyze_single_video(
         print(f"Finished inference at: {timer.end_date}")
         print(f"Total runtime: {timer.duration} secs")
         print()
+
+
+def _keeps_every_part(batch: TrackingData, idx_to_keep: list) -> bool:
+    """
+    True when selecting idx_to_keep would return every body part in order. The
+    selection then copies the whole batch for nothing: full-resolution maps and
+    their offsets, every batch.
+    """
+    return idx_to_keep == list(range(batch.get_bodypart_count()))
 
 
 def _read_frames(video: cv2.VideoCapture, batch_size: int, buffer: np.ndarray = None):

@@ -492,27 +492,33 @@ class TopDownModelExtractor(SleapModelExtractor):
         flat_crops = crop_confs.transpose(0, 3, 1, 2).reshape(
             n_crops * n_parts, crop_h, crop_w
         )
-        canvas = _restore_crops(
-            (batch_size, conf_h, conf_w, n_parts),
-            (
-                np.repeat(batch, n_parts),
-                np.repeat(rows, n_parts) / inst_downscale,
-                np.repeat(cols, n_parts) / inst_downscale,
-                np.tile(np.arange(n_parts), n_crops),
-            ),
-            flat_crops,
+        canvas_shape = (batch_size, conf_h, conf_w, n_parts)
+        entries = (
+            np.repeat(batch, n_parts),
+            np.repeat(rows, n_parts) / inst_downscale,
+            np.repeat(cols, n_parts) / inst_downscale,
+            np.tile(np.arange(n_parts), n_crops),
         )
 
-        if self._refinement_kernel_size <= 1:
-            offsets = None
-        elif _on_gpu(self._device):
-            offsets = _create_integral_offsets_torch(
-                canvas, inst_downscale, self._refinement_kernel_size, self._device
+        if _on_gpu(self._device):
+            # The canvas is full resolution and nearly all zero; it stays on the
+            # GPU, and tracking copies back only the cells it keeps.
+            canvas = _restore_crops_torch(canvas_shape, entries, flat_crops, self._device)
+            offsets = (
+                _integral_offsets_on_device(
+                    canvas, inst_downscale, self._refinement_kernel_size
+                )
+                if self._refinement_kernel_size > 1
+                else None
             )
-        else:
-            offsets = _create_integral_offsets(
-                canvas, inst_downscale, self._refinement_kernel_size
-            )
+            return torch.clamp(canvas, 0, 1), offsets, inst_downscale
+
+        canvas = _restore_crops(canvas_shape, entries, flat_crops)
+        offsets = (
+            _create_integral_offsets(canvas, inst_downscale, self._refinement_kernel_size)
+            if self._refinement_kernel_size > 1
+            else None
+        )
         return _fix_conf_map(canvas), offsets, inst_downscale
 
 
@@ -861,17 +867,33 @@ def _create_integral_offsets_torch(
     probs: np.ndarray, stride: float, kernel_size: int, device: str
 ) -> np.ndarray:
     """_create_integral_offsets computed on the GPU: the same six 1-D correlations."""
+    return (
+        _integral_offsets_on_device(
+            torch.as_tensor(np.ascontiguousarray(probs), device=device),
+            stride,
+            kernel_size,
+        )
+        .contiguous()
+        .cpu()
+        .numpy()
+    )
+
+
+@resolve_lazy_imports
+def _integral_offsets_on_device(probs, stride: float, kernel_size: int):
+    """
+    The six 1-D correlations of _create_integral_offsets on a (batch, height,
+    width, parts) tensor, returning (batch, height, width, parts, 2) offsets on
+    the same device.
+    """
     functional = torch.nn.functional
     if kernel_size % 2 == 0:
         kernel_size += 1
     half = (kernel_size - 1) // 2
     batch, height, width, parts = probs.shape
+    device = probs.device
 
-    x = (
-        torch.as_tensor(np.ascontiguousarray(probs), device=device)
-        .permute(0, 3, 1, 2)
-        .reshape(batch * parts, 1, height, width)
-    )
+    x = probs.permute(0, 3, 1, 2).reshape(batch * parts, 1, height, width)
     ramp = (torch.arange(kernel_size, device=device, dtype=x.dtype) - half) * stride
     ones = torch.ones(kernel_size, device=device, dtype=x.dtype)
 
@@ -893,13 +915,187 @@ def _create_integral_offsets_torch(
     offsets = torch.nan_to_num(
         torch.stack([x_moments, y_moments], dim=-1) / weights.unsqueeze(-1)
     )  # (batch * parts, 1, height, width, 2)
-    return (
-        offsets.reshape(batch, parts, height, width, 2)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-        .cpu()
-        .numpy()
+    return offsets.reshape(batch, parts, height, width, 2).permute(0, 2, 3, 1, 4)
+
+
+@resolve_lazy_imports
+def _restore_crops_torch(
+    img_shape: tuple,
+    crop_centers: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    crops: np.ndarray,
+    device: str,
+):
+    """
+    _restore_crops painted on the device, as a float32 tensor. The interpolation
+    runs in float64 and is cast to float32 as it is painted, as numpy does, and
+    crops are painted in order, so where they overlap the later crop wins, as in
+    numpy's assignment.
+    """
+    batch, y, x, part = crop_centers
+    crop_h, crop_w = crops.shape[-2:]
+    y = np.clip(y, 0, img_shape[1])
+    x = np.clip(x, 0, img_shape[2])
+    crop_start_x = np.floor(x - crop_w / 2).astype(int)
+    crop_end_x = crop_start_x + crop_w
+    crop_start_y = np.floor(y - crop_h / 2).astype(int)
+    crop_end_y = crop_start_y + crop_h
+
+    pad_x = (
+        -min(0, np.min(crop_start_x)),
+        max(img_shape[2], np.max(crop_end_x)) - img_shape[2],
     )
+    pad_y = (
+        -min(0, np.min(crop_start_y)),
+        max(img_shape[1], np.max(crop_end_y)) - img_shape[1],
+    )
+
+    img = torch.zeros(
+        (
+            img_shape[0],
+            img_shape[1] + sum(pad_y),
+            img_shape[2] + sum(pad_x),
+            img_shape[3],
+        ),
+        dtype=torch.float32,
+        device=device,
+    )
+
+    # _interpolate_crop, term for term.
+    padded = torch.nn.functional.pad(torch.as_tensor(crops, device=device), (1, 1, 1, 1))
+    fx = torch.as_tensor(np.reshape((x - crop_w / 2) % 1, [-1, 1, 1]), device=device)
+    fy = torch.as_tensor(np.reshape((y - crop_h / 2) % 1, [-1, 1, 1]), device=device)
+    painted = (
+        fx * fy * padded[:, 2:, 2:]
+        + (1 - fx) * fy * padded[:, 2:, 1:-1]
+        + fx * (1 - fy) * padded[:, 1:-1, 2:]
+        + (1 - fx) * (1 - fy) * padded[:, 1:-1, 1:-1]
+    )
+
+    shift_x = crop_start_x + pad_x[0]
+    shift_y = crop_start_y + pad_y[0]
+    for i in range(len(batch)):
+        img[
+            batch[i],
+            shift_y[i] : shift_y[i] + crop_h,
+            shift_x[i] : shift_x[i] + crop_w,
+            part[i],
+        ] = painted[i]
+
+    return img[
+        :, pad_y[0] : img.shape[1] - pad_y[1], pad_x[0] : img.shape[2] - pad_x[1], :
+    ]
+
+
+class DeviceTrackingData(TrackingData):
+    """
+    TrackingData whose maps stay on the torch device that computed them.
+
+    The top-down frontend paints a full-resolution map for every part, nearly all
+    of it zero. Copying those maps and their offsets to the CPU every batch, then
+    scanning them there for the few cells tracking keeps, took most of the time
+    spent on each frame. Anything that reads the maps (get_source_map,
+    get_offset_map, get_prob_table...) gets them copied over once, so it sees the
+    same numbers; cells_above sends only the cells above a threshold, which is
+    all sparsification reads.
+    """
+
+    def __init__(self, probs, offsets, stride: float):
+        self._probs_device = probs
+        self._offsets_device = offsets
+        self._scmap_host = None
+        self._locref_host = None
+        self._scaling = stride
+        self._cells = {}
+
+    @property
+    def _scmap(self) -> np.ndarray:
+        if self._scmap_host is None:
+            self._scmap_host = self._probs_device.cpu().numpy()
+        return self._scmap_host
+
+    @_scmap.setter
+    def _scmap(self, value: np.ndarray):
+        self._scmap_host = value
+        self._probs_device = None
+        self._cells = {}
+
+    @property
+    def _locref(self) -> Optional[np.ndarray]:
+        if self._locref_host is None and self._offsets_device is not None:
+            self._locref_host = self._offsets_device.cpu().numpy()
+        return self._locref_host
+
+    @_locref.setter
+    def _locref(self, value: Optional[np.ndarray]):
+        self._locref_host = value
+        self._offsets_device = None
+        self._cells = {}
+
+    def _shape(self) -> tuple:
+        if self._probs_device is not None:
+            return tuple(self._probs_device.shape)
+        return self._scmap_host.shape
+
+    def get_frame_count(self) -> int:
+        return self._shape()[0]
+
+    def get_frame_height(self) -> int:
+        return self._shape()[1]
+
+    def get_frame_width(self) -> int:
+        return self._shape()[2]
+
+    def get_bodypart_count(self) -> int:
+        return self._shape()[3]
+
+    def cells_above(
+        self, frame: int, bodypart: int, threshold: float
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """
+        The cells of one frame and part with a probability above threshold, as
+        SparseTrackingData.sparsify reads them from dense maps: row and column
+        indices in row-major order, their probabilities, and their x and y
+        offsets. None if the maps have since been replaced on the host.
+        """
+        if self._probs_device is None or (
+            self._offsets_device is None and self._locref_host is not None
+        ):
+            return None
+
+        # numpy compares a float32 map to a Python float in float32, and to a
+        # numpy float64 in float64; follow suit.
+        dtype = np.result_type(np.float32, threshold)
+        key = (dtype.str, float(threshold))
+        if key not in self._cells:
+            self._cells[key] = self._all_cells_above(np.asarray(threshold, dtype))
+        index, probs, offsets = self._cells[key]
+
+        # Rows run in (frame, row, column, part) order, so one frame and part's
+        # rows are already in the row-major order np.nonzero gives.
+        mine = (index[:, 0] == frame) & (index[:, 3] == bodypart)
+        return (
+            index[mine, 1],
+            index[mine, 2],
+            probs[mine],
+            offsets[mine, 0],
+            offsets[mine, 1],
+        )
+
+    @resolve_lazy_imports
+    def _all_cells_above(self, threshold: np.ndarray):
+        probs = self._probs_device
+        limit = torch.as_tensor(threshold, device=probs.device)
+        if limit.dtype != probs.dtype:
+            above = probs.to(limit.dtype) > limit
+        else:
+            above = probs > limit
+        index = torch.nonzero(above)
+        values = probs[above]
+        if self._offsets_device is not None:
+            offsets = self._offsets_device[above].cpu().numpy()
+        else:
+            offsets = np.zeros((len(values), 2), dtype=np.float32)
+        return index.cpu().numpy().astype(np.int64), values.cpu().numpy(), offsets
 
 
 class PredictorExtractor:
@@ -937,4 +1133,6 @@ class PredictorExtractor:
         if offsets is not None:
             offsets = offsets[:, :trim_h, :trim_w]
 
+        if not isinstance(probs, np.ndarray):
+            return DeviceTrackingData(probs, offsets, downscale)
         return TrackingData(probs, offsets, downscale)
