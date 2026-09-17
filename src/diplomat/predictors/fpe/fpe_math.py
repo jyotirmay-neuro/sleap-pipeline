@@ -252,6 +252,10 @@ def __rescale(coords, input_scale, dest_scale):
     return [v * mult for v in coords]
 
 
+_FLOATS = (np.float32, np.float64)
+_TABLE_TYPES = (np.float32, np.float64, np.int32, np.int64)
+
+
 def table_transition_interpolate(
     prior_coords: Coords,
     prior_scale: float,
@@ -274,10 +278,60 @@ def table_transition_interpolate(
     :return: A 2D array containing all the transition probabilities for going from any pixel in prior to
              any pixel in current, indexed by current first, prior second...
     """
-
     px, py = __rescale(prior_coords, prior_scale, lookup_scale)
     cx, cy = __rescale(current_coords, current_scale, lookup_scale)
 
+    # The interpolation builds some thirty arrays the size of the result. A
+    # kernel writes the result in one pass instead, with the same arithmetic;
+    # inputs it cannot reproduce exactly fall through to the arrays below.
+    # Whatever the table holds, the row fractions are float64, so every
+    # multiplication and the result are float64, as they are below.
+    if (
+        isinstance(lookup_table, np.ndarray)
+        and lookup_table.ndim == 2
+        and lookup_table.dtype.type in _TABLE_TYPES
+        and all(isinstance(v, np.ndarray) and v.ndim == 1 and v.dtype.type in _FLOATS
+                for v in (px, py, cx, cy))
+        and px.dtype == py.dtype
+        and cx.dtype == cy.dtype
+        and len(px) > 0
+        and len(cx) > 0
+    ):
+        out = np.empty((len(cx), len(px)), dtype=np.float64)
+        if _interpolate_table(cx, cy, px, py, lookup_table, out):
+            return out
+
+    return _interpolate_with_arrays(px, py, cx, cy, lookup_table)
+
+
+@numba.njit(nogil=True, boundscheck=False)
+def _interpolate_table(cx, cy, px, py, table, out):
+    """
+    The bi-linear table lookup of table_transition_interpolate, written straight
+    into out. Same operations, order and precisions, so the values are identical.
+    Returns False without finishing if a lookup would leave the table, where the
+    array version raises.
+    """
+    height, width = table.shape
+    for i in range(cx.shape[0]):
+        for j in range(px.shape[0]):
+            dx = np.abs(cx[i] - px[j])
+            dy = np.abs(cy[i] - py[j])
+            if not (dx < width and dy < height):
+                return False
+            lx = np.int64(dx)
+            ly = np.int64(dy)
+            rx = np.float64(dx) - np.float64(lx)
+            ry = np.float64(dy) - np.float64(ly)
+            lxp1 = min(lx + 1, width - 1)
+            lyp1 = min(ly + 1, height - 1)
+            top = table[ly, lx] * (1.0 - rx) + table[ly, lxp1] * rx
+            bottom = table[lyp1, lx] * (1.0 - rx) + table[lyp1, lxp1] * rx
+            out[i, j] = top * (1.0 - ry) + bottom * ry
+    return True
+
+
+def _interpolate_with_arrays(px, py, cx, cy, lookup_table):
     delta_x = np.abs(np.expand_dims(cx, 1) - np.expand_dims(px, 0))
     delta_y = np.abs(np.expand_dims(cy, 1) - np.expand_dims(py, 0))
 
@@ -339,9 +393,6 @@ def _best_table_transitions(
                 found = True
         out[i] = np.nan if (nan_seen and not ignore_nan) else best
     return True
-
-
-_FLOATS = (np.float32, np.float64)
 
 
 def best_table_transitions(
