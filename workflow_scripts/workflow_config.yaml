@@ -164,6 +164,15 @@ diplomat:
     # gave the fewest identity fragments (56 at cap 500, 43 at cap 2000),
     # while seg 200 gave more complete frames but more breaks.
     segment_size: 1000
+    # Anchor segments on frames where some animals are out of view. Each segment
+    # is tracked outward from a "fix frame", and DIPLOMAT only accepts a frame
+    # with every animal detected. These recordings show part of the arena, so no
+    # frame qualified: every run fell back to one anchor for the whole session,
+    # tracked one segment after another -- a single core, with errors carried
+    # the whole length of the session. With this on, each uncovered stretch gets
+    # its own anchor, and segments run in parallel. Frames with every animal
+    # detected are still preferred wherever they exist.
+    partial_fix_frames: true
     # 'hungarian' is optimal, 'greedy' is faster and may swap identities.
     assignment_algorithm: hungarian
     # z-score above which a pose counts as an outlier in the skeletal distance

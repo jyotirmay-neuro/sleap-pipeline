@@ -917,7 +917,7 @@ class SegmentedFramePassEngine(Predictor):
             thread_count=self._get_thread_count(),
         )
 
-        segmentor = EndPointSegmentor(segment_size)
+        segmentor = EndPointSegmentor(segment_size, self.settings.partial_fix_frames)
 
         if reset_bar and progress_bar is not None:
             progress_bar.message("Determining Optimal Segments...")
@@ -926,8 +926,17 @@ class SegmentedFramePassEngine(Predictor):
         self._segments = segmentor.segment(scores, fallback_scores, progress_bar)
 
         # Sort the segments by the start of the segment...
-        self._segment_scores = scores[self._segments[:, 2]]
-        self._segment_scores[self._segments[:, 2] == -1] = -np.inf
+        fix_frames = self._segments[:, 2]
+        self._segment_scores = scores[fix_frames]
+        # A segment anchored on a frame with some bodies out of view has no full
+        # score; rank it by the fallback score, which is on the same scale and
+        # never above the full score of the same frame.
+        self._segment_scores = np.where(
+            np.isneginf(self._segment_scores),
+            fallback_scores[fix_frames],
+            self._segment_scores,
+        )
+        self._segment_scores[fix_frames == -1] = -np.inf
         sort_order = self._segments[:, 0].argsort()
         self._segments = self._segments[sort_order]
         self._segment_scores = self._segment_scores[sort_order]
@@ -1739,6 +1748,13 @@ class SegmentedFramePassEngine(Predictor):
                 200,
                 type_casters.RangedInteger(10, np.inf),
                 "The size of the segments in frames to break the video into for tracking.",
+            ),
+            "partial_fix_frames": (
+                True,
+                bool,
+                "Anchor segments on frames where some bodies are not detected, wherever no frame with every body "
+                "detected exists nearby. Without it, a video in which some animal is always out of view has no fix "
+                "frame at all, and is tracked from a single anchor, one segment after another.",
             ),
             "export_frame_path": (
                 None,

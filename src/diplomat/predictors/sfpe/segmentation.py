@@ -68,20 +68,31 @@ class MidpointSegmentor(Segmentor):
 
 
 class EndPointSegmentor(Segmentor):
-    def __init__(self, size: int):
+    def __init__(self, size: int, partial_fix_frames: bool = False):
+        """
+        :param size: The largest segment, in frames.
+        :param partial_fix_frames: Also anchor segments on frames where some
+            bodies are not detected, wherever no frame with every body detected
+            is available. Without it, a video in which some animal is always
+            out of view has no fix frame at all: one frame then anchors the
+            whole video, every other segment is seeded from its neighbour in
+            turn -- one after another, so on one core, and with errors carried
+            the whole length of the video.
+        """
         self._size = size
+        self._partial_fix_frames = partial_fix_frames
 
-    def segment(
+    def _place_fix_frames(
         self,
         scores: np.ndarray,
-        fallback_scores: np.ndarray,
+        eligible: np.ndarray,
+        location_ids: np.ndarray,
         progress_bar: Optional[ProgressBar],
-    ) -> np.ndarray:
-        location_ids = np.zeros(len(scores), np.uint8)
+    ):
         ordered_scores = np.argsort(scores, kind="stable")[::-1]
 
         for frame_idx in ordered_scores:
-            if np.isneginf(scores[frame_idx]):
+            if not eligible[frame_idx]:
                 continue
 
             if location_ids[frame_idx] != 0:
@@ -97,6 +108,30 @@ class EndPointSegmentor(Segmentor):
             if progress_bar is not None:
                 progress_bar.update()
 
+    def segment(
+        self,
+        scores: np.ndarray,
+        fallback_scores: np.ndarray,
+        progress_bar: Optional[ProgressBar],
+    ) -> np.ndarray:
+        location_ids = np.zeros(len(scores), np.uint8)
+        self._place_fix_frames(scores, ~np.isneginf(scores), location_ids, progress_bar)
+        full_count = int(np.sum(location_ids == 2))
+
+        if self._partial_fix_frames:
+            # Anchor every stretch the full-detection frames left uncovered, by
+            # the fallback score, which penalises missing parts rather than
+            # ruling the frame out. Stretches already anchored are untouched.
+            self._place_fix_frames(
+                fallback_scores, np.isfinite(fallback_scores), location_ids, progress_bar
+            )
+            partial_count = int(np.sum(location_ids == 2)) - full_count
+            if partial_count > 0:
+                print(
+                    f"Fix frames: {full_count} with every body detected, "
+                    f"{partial_count} with some bodies out of view."
+                )
+
         segments = GrowableNumpyArray(3, np.int64)
 
         prior_border = -1
@@ -108,7 +143,7 @@ class EndPointSegmentor(Segmentor):
             )
             fix_frames = np.array([np.argmax(fallback_scores)])
 
-        for next_border in np.append(fix_frames, len(ordered_scores)):
+        for next_border in np.append(fix_frames, len(scores)):
             if next_border == 0:
                 prior_border = next_border
                 continue
