@@ -1,4 +1,5 @@
 from typing import Optional, Callable, Tuple, Iterable, Union
+import numba
 import numpy as np
 
 to_log_space = np.log
@@ -296,3 +297,120 @@ def table_transition_interpolate(
         + __trans(lookup_table, lxp1, lyp1) * rx
     )
     return top_interp * (1 - ry) + bottom_interp * ry
+
+
+@numba.njit(nogil=True, boundscheck=False)
+def _best_table_transitions(
+    current_probs, cx, cy, prior_probs, px, py, table, penalty, ignore_nan, out
+):
+    """
+    For each current cell i, the best over prior cells j of
+    ``(current_probs[i] + (interpolated table value + penalty)) + prior_probs[j]``.
+
+    The same operations, in the same order and at the same precisions, as the
+    numpy expression built from table_transition_interpolate, so the results are
+    bit-identical; but no (current x prior) matrices are allocated. Returns False
+    without finishing if a lookup would leave the table (numpy raises there).
+    """
+    height, width = table.shape
+    for i in range(cx.shape[0]):
+        best = np.nan
+        found = False
+        nan_seen = False
+        cur = current_probs[i]
+        for j in range(px.shape[0]):
+            dx = np.abs(cx[i] - px[j])
+            dy = np.abs(cy[i] - py[j])
+            if not (dx < width and dy < height):
+                return False
+            lx = np.int64(dx)
+            ly = np.int64(dy)
+            rx = np.float64(dx) - np.float64(lx)
+            ry = np.float64(dy) - np.float64(ly)
+            lxp1 = min(lx + 1, width - 1)
+            lyp1 = min(ly + 1, height - 1)
+            top = table[ly, lx] * (1.0 - rx) + table[ly, lxp1] * rx
+            bottom = table[lyp1, lx] * (1.0 - rx) + table[lyp1, lxp1] * rx
+            value = (cur + ((top * (1.0 - ry) + bottom * ry) + penalty)) + prior_probs[j]
+            if value != value:
+                nan_seen = True
+            elif not found or value > best:
+                best = value
+                found = True
+        out[i] = np.nan if (nan_seen and not ignore_nan) else best
+    return True
+
+
+_FLOATS = (np.float32, np.float64)
+
+
+def best_table_transitions(
+    prior_probs: Probs,
+    prior_coords: Coords,
+    prior_scale: float,
+    current_probs: Probs,
+    current_coords: Coords,
+    current_scale: float,
+    lookup_table: np.ndarray,
+    lookup_scale: float,
+    penalty: float,
+    merge_internal: Callable,
+) -> Optional[np.ndarray]:
+    """
+    Compute ``merge_internal(current_probs[:, None] + (table_transition_interpolate(...) + penalty)
+    + prior_probs[None, :], 1)`` without building the transition matrix, for merge_internal
+    np.max or np.nanmax. The result is identical to the numpy expression.
+
+    :returns: The merged array, or None if these inputs are not ones this can reproduce exactly (other
+              dtypes or merges, empty states, a lookup leaving the table), in which case the caller
+              should evaluate the numpy expression.
+    """
+    if merge_internal is np.nanmax:
+        ignore_nan = True
+    elif merge_internal is np.max:
+        ignore_nan = False
+    else:
+        return None
+
+    px, py = __rescale(prior_coords, prior_scale, lookup_scale)
+    cx, cy = __rescale(current_coords, current_scale, lookup_scale)
+    prior_probs = np.asarray(prior_probs)
+    current_probs = np.asarray(current_probs)
+    # The float32 coordinate arithmetic must stay float32, as it is in numpy, so
+    # the kernel is compiled per dtype rather than handed float64 copies.
+    arrays = (px, py, cx, cy, prior_probs, current_probs)
+    if (
+        any(
+            not isinstance(a, np.ndarray) or a.ndim != 1 or a.dtype.type not in _FLOATS
+            for a in arrays
+        )
+        or px.dtype != py.dtype
+        or cx.dtype != cy.dtype
+        or lookup_table.dtype != np.float64
+        or lookup_table.ndim != 2
+        or len(px) == 0
+        or len(cx) == 0
+        or len(px) != len(prior_probs)
+        or len(cx) != len(current_probs)
+    ):
+        return None
+
+    result_type = np.result_type(current_probs, prior_probs, lookup_table, penalty)
+    if result_type != np.float64:
+        return None
+
+    out = np.empty(len(cx), dtype=np.float64)
+    if not _best_table_transitions(
+        current_probs,
+        cx,
+        cy,
+        prior_probs,
+        px,
+        py,
+        lookup_table,
+        np.float64(penalty),
+        ignore_nan,
+        out,
+    ):
+        return None
+    return out

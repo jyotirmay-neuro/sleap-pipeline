@@ -161,6 +161,41 @@ class ViterbiTransitionTable:
             + multiplier
         )
 
+    def best_transitions(
+        self,
+        prior_state: int,
+        prior_probs: Probs,
+        prior_coords: Coords,
+        prior_dscale: float,
+        current_state: int,
+        current_probs: Probs,
+        current_coords: Coords,
+        current_dscale: float,
+        merge_internal: Callable,
+    ) -> Optional[np.ndarray]:
+        """
+        ``merge_internal(current_probs[:, None] + self(...) + prior_probs[None, :], 1)``, computed
+        without the transition matrix. Building that matrix for every pair of states was most of the
+        time spent tracking. Returns None where only the full expression can give the same result, so
+        callers evaluate it instead.
+        """
+        if prior_state == States.ENTER or current_state == States.ENTER:
+            # Constant transitions to or from a single state; cheap as they are.
+            return None
+
+        return fpe_math.best_table_transitions(
+            prior_probs,
+            prior_coords,
+            prior_dscale,
+            current_probs,
+            current_coords,
+            current_dscale,
+            self._table,
+            self._table_down_scale,
+            self._occ_trans_penalty if (current_state == States.OCCLUDED) else 0,
+            merge_internal,
+        )
+
 
 class MITViterbi(FramePass):
     """
@@ -1139,16 +1174,30 @@ class MITViterbi(FramePass):
         A list of numpy arrays representing the merged transition probabilities for each body part.
         """
 
+        best_transitions = getattr(transition_function, "best_transitions", None)
+
+        def best_from_prior(pstate, pprob, pcoord, pscale, cstate, cprob, ccoord, cscale):
+            if best_transitions is not None:
+                best = best_transitions(
+                    pstate, pprob, pcoord, pscale, cstate, cprob, ccoord, cscale, merge_internal
+                )
+                if best is not None:
+                    return best
+
+            return merge_internal(
+                np.expand_dims(cprob, 1)
+                + transition_function(
+                    pstate, pprob, pcoord, pscale, cstate, cprob, ccoord, cscale
+                )
+                + np.expand_dims(pprob, 0),
+                1,
+            )
+
         return [
             merge_arrays(
                 [
-                    merge_internal(
-                        np.expand_dims(cprob, 1)
-                        + transition_function(
-                            pstate, pprob, pcoord, pscale, cstate, cprob, ccoord, cscale
-                        )
-                        + np.expand_dims(pprob, 0),
-                        1,
+                    best_from_prior(
+                        pstate, pprob, pcoord, pscale, cstate, cprob, ccoord, cscale
                     )
                     for pstate, pprob, pcoord, pscale in prior_data
                 ]
