@@ -50,6 +50,8 @@ import logging
 import subprocess
 import sys
 from collections import deque
+from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -246,8 +248,21 @@ def resolve_anchor(node_names: list, cfg: dict) -> int:
 # A part that disagrees with the rest is ignored rather than trusted, so one
 # part stuck on a neighbouring animal no longer drags the position with it.
 
-TOLERANCE = 0.5      # a distance within 50% of its labelled value agrees
+TOLERANCE = 0.5      # a distance may shrink to half its labelled value and agree
+# Bodies bend and foreshorten, so distances between parts shrink a lot, but they
+# do not stretch: allowing +50% on the long links let parts of a neighbouring
+# animal agree with this one (head to tail could read 91 px on a 61 px body).
+STRETCH = 0.25       # ... but may only grow by a quarter
+NOISE_PX = 8.0       # ... or by this much, whichever is more, for localisation error
 MIN_SUPPORT = 2      # parts that must agree before a position is trusted
+
+
+def _agrees(gap: np.ndarray, expected: float, tolerance: float = TOLERANCE) -> np.ndarray:
+    """Whether measured part distances fit the labelled one; False where unmeasured."""
+    lower = expected * (1.0 - tolerance)
+    upper = expected + max(STRETCH * expected, NOISE_PX)
+    with np.errstate(invalid="ignore"):
+        return np.where(np.isnan(gap), False, (gap >= lower) & (gap <= upper))
 
 
 def _config_part_weights(cfg: dict) -> Optional[list]:
@@ -302,27 +317,62 @@ def expected_link_distances(node_names: list, cfg: dict,
     return expected, source
 
 
+@lru_cache(maxsize=None)
+def _part_sets(n: int) -> tuple:
+    """Every set of MIN_SUPPORT or more parts, largest first.
+
+    Each entry carries the set, its bits among the parts, and the bits of the
+    pairs inside it (pairs numbered as in body_positions), so testing whether a
+    set is detected and fully agreeing is two mask comparisons.
+    """
+    pair_index = {pair: p for p, pair in
+                  enumerate((i, j) for i in range(n) for j in range(i + 1, n))}
+    sets = []
+    for size in range(n, MIN_SUPPORT - 1, -1):
+        for members in combinations(range(n), size):
+            pair_bits = 0
+            for a, b in combinations(members, 2):
+                pair_bits |= 1 << pair_index[(a, b)]
+            sets.append((members, sum(1 << m for m in members), pair_bits))
+    return tuple(sets)
+
+
 def _group_for_pattern(det_bits: int, agree_bits: int, pairs: list, n: int,
-                       anchor_idx: int) -> tuple:
-    """The largest set of parts that all agree, for one detection/agreement pattern."""
-    detected = [i for i in range(n) if det_bits >> i & 1]
-    parent = {i: i for i in detected}
+                       anchor_idx: int) -> Tuple[tuple, int]:
+    """The parts to place the animal by, and how many parts back that placement.
 
-    def root(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    A group is a set of detected parts in which every pair sits at its labelled
+    distance. Every pair, not a chain in which each part agrees with the next:
+    the long skip links tolerate half a body of error, so a chain let a part on
+    a neighbouring animal — or an anchor pulled off its body — join through
+    them while disagreeing with the parts beside it.
 
-    for p, (i, j) in enumerate(pairs):
-        if agree_bits >> p & 1:
-            parent[root(i)] = root(j)
+    The largest group wins. Equal groups are resolved towards those holding the
+    anchor; if several remain, the parts they share are used; if they share
+    nothing, the frame holds two different bodies and the animal is left
+    unplaced rather than placed on a coin flip between them.
+    """
+    if n > 12:
+        raise ValueError(f"{n} parts is too many to search every group of")
+    best_size, tied = 0, []
+    for members, member_bits, pair_bits in _part_sets(n):
+        if len(members) < best_size:
+            break
+        if member_bits & det_bits != member_bits or pair_bits & agree_bits != pair_bits:
+            continue
+        best_size = len(members)
+        tied.append(members)
+    if not tied:
+        return (), 0
 
-    groups = {}
-    for i in detected:
-        groups.setdefault(root(i), []).append(i)
-    best = max(groups.values(), key=lambda g: (len(g), anchor_idx in g), default=[])
-    return tuple(best) if len(best) >= MIN_SUPPORT else ()
+    holding_anchor = [g for g in tied if anchor_idx in g]
+    candidates = holding_anchor or tied
+    if len(candidates) == 1:
+        return candidates[0], best_size
+    shared = tuple(sorted(set(candidates[0]).intersection(*candidates[1:])))
+    if len(shared) >= MIN_SUPPORT or (holding_anchor and anchor_idx in shared):
+        return shared, best_size
+    return (), 0
 
 
 def _anchor_weights(group: tuple, cumulative: np.ndarray, anchor_idx: int) -> np.ndarray:
@@ -345,11 +395,12 @@ def body_positions(tracks: np.ndarray, node_names: list, cfg: dict,
                    expected: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
     """Per frame and track: where the animal is, and how many parts agree on it.
 
-    Parts are grouped when the distance between them matches the labelled one.
-    The largest group wins, ties going to the group holding the anchor, and the
-    anchor's position is read off that group. When nothing agrees, a detected
-    anchor is used on its own, and a single detected part is used as a last
-    resort; both are reported with a support of 1 so they can be told apart.
+    The animal is placed by the largest group of parts in which every pair sits
+    at its labelled distance (see _group_for_pattern), and the anchor's position
+    is read off that group. When no two parts agree, a detected anchor is used
+    on its own and reported with a support of 1. Any other lone part is not:
+    it sits somewhere along the body, so using it would move the animal by up
+    to half a body length between frames and show up as speed that never was.
 
     Returns positions (frames, tracks, 2) with NaN where the animal has no
     position, and support (frames, tracks) counting the agreeing parts.
@@ -369,8 +420,7 @@ def body_positions(tracks: np.ndarray, node_names: list, cfg: dict,
     agree_bits = np.zeros((n_frames, n_tracks), dtype=np.int64)
     for p, (i, j) in enumerate(pairs):
         gap = np.linalg.norm(tracks[:, :, i, :] - tracks[:, :, j, :], axis=-1)
-        ok = np.abs(gap - expected[i, j]) <= tolerance * expected[i, j]
-        agree_bits |= np.where(np.isnan(gap), False, ok).astype(np.int64) << p
+        agree_bits |= _agrees(gap, expected[i, j], tolerance).astype(np.int64) << p
 
     positions = np.full((n_frames, n_tracks, 2), np.nan, dtype=np.float32)
     support = np.zeros((n_frames, n_tracks), dtype=np.int8)
@@ -380,21 +430,17 @@ def body_positions(tracks: np.ndarray, node_names: list, cfg: dict,
     keys = det_bits | (agree_bits << n_nodes)
     for key in np.unique(keys):
         where = keys == key
-        group = _group_for_pattern(int(key) & ((1 << n_nodes) - 1),
-                                   int(key) >> n_nodes, pairs, n_nodes, ti)
+        group, agreeing = _group_for_pattern(int(key) & ((1 << n_nodes) - 1),
+                                             int(key) >> n_nodes, pairs, n_nodes, ti)
         if not group:
-            lone = [i for i in range(n_nodes) if int(key) >> i & 1]
-            if ti in lone:
-                lone = [ti]
-            elif len(lone) != 1:
-                continue      # parts that agree on nothing place no animal
-            positions[where] = tracks[:, :, lone[0], :][where]
-            support[where] = 1
+            if int(key) >> ti & 1:
+                positions[where] = tracks[:, :, ti, :][where]
+                support[where] = 1
             continue
         weights = _anchor_weights(group, cumulative, ti)
         stacked = np.stack([tracks[:, :, i, :] for i in group], axis=-1)   # (F, T, 2, k)
         positions[where] = (stacked @ weights)[where]
-        support[where] = len(group)
+        support[where] = agreeing
 
     return positions, support
 
@@ -425,9 +471,10 @@ def track_quality_report(positions: np.ndarray, support: np.ndarray,
     rows = []
     for t in range(n_tracks):
         seen = placed[:, t]
-        idx = np.flatnonzero(seen)
-        steps = (np.linalg.norm(np.diff(positions[idx, t, :], axis=0), axis=-1)
-                 if len(idx) > 1 else np.zeros(0))
+        # Only frame-to-frame steps: across a gap an animal may legitimately
+        # have walked a long way, and counting that made every gap a "jump".
+        adjacent = np.flatnonzero(seen[1:] & seen[:-1])
+        steps = np.linalg.norm(positions[adjacent + 1, t, :] - positions[adjacent, t, :], axis=-1)
         runs = np.diff(np.concatenate([[0], seen.astype(int), [0]]))
         starts, ends = np.flatnonzero(runs == 1), np.flatnonzero(runs == -1)
         lengths = ends - starts
@@ -436,7 +483,8 @@ def track_quality_report(positions: np.ndarray, support: np.ndarray,
             "frames_placed": int(seen.sum()),
             "coverage": round(float(seen.mean()), 3),
             "mean_parts_agreeing": round(float(support[seen, t].mean()), 2) if seen.any() else 0.0,
-            "heading_usable": round(float((support[:, t] >= 3).mean()), 3),
+            # Of the frames where the animal is placed, not of all frames.
+            "heading_usable": round(float((support[seen, t] >= 3).mean()), 3) if seen.any() else 0.0,
             "anchor_only": int((support[:, t] == 1).sum()),
             "pieces": int(len(lengths)),
             "mean_piece_sec": round(float(lengths.mean() / fps), 2) if len(lengths) else 0.0,
@@ -604,6 +652,26 @@ def _heading(tracks: np.ndarray, frag: dict, ti: int, end: bool = True,
     return d / n if n > 1e-6 else np.array([0.0, 0.0])
 
 
+def _continuation_cost(held: list, start: int, end: int, start_xy: np.ndarray,
+                       end_xy: np.ndarray, empty_cost: float) -> float:
+    """How far a chain would jump to continue the animal already in a slot.
+
+    The distance from where that animal was last seen before the chain starts,
+    and to where it is next seen after the chain ends, averaged over whichever
+    exist. A slot holding nothing costs `empty_cost`, so a chain joins an animal
+    that is close enough and otherwise takes a free slot.
+    """
+    jumps = []
+    before = [h for h in held if h[1] < start]
+    after = [h for h in held if h[0] > end]
+    if before:
+        jumps.append(np.linalg.norm(max(before, key=lambda h: h[1])[3] - start_xy))
+    if after:
+        jumps.append(np.linalg.norm(min(after, key=lambda h: h[0])[2] - end_xy))
+    jumps = [j for j in jumps if np.isfinite(j)]
+    return float(np.mean(jumps)) if jumps else float(empty_cost)
+
+
 def global_stitch(
     tracks: np.ndarray,
     ti: int,
@@ -630,9 +698,15 @@ def global_stitch(
     INF = 1e9
     cost = np.full((n_frags, n_frags), INF)
 
+    # Fragments are cut where the animal has no position, so their ends must be
+    # read the same way. Reading the anchor here while fragments were cut on the
+    # body left every fragment ending on a hidden-anchor frame unlinkable.
+    def place(frame, track):
+        return pos[frame, track, :] if pos is not None else tracks[frame, track, ti, :]
+
     for i, fi in enumerate(frags):
-        end_pos = tracks[fi["end"], fi["track"], ti, :]
-        end_head = _heading(tracks, fi, ti, end=True)
+        end_pos = place(fi["end"], fi["track"])
+        end_head = _heading(tracks, fi, ti, end=True, pos=pos)
 
         for j, fj in enumerate(frags):
             if i == j:
@@ -640,7 +714,7 @@ def global_stitch(
             gap = fj["start"] - fi["end"]
             if gap < 1 or gap > max_gap:
                 continue
-            start_pos = tracks[fj["start"], fj["track"], ti, :]
+            start_pos = place(fj["start"], fj["track"])
 
             if np.isnan(end_pos).any() or np.isnan(start_pos).any():
                 continue
@@ -649,7 +723,7 @@ def global_stitch(
             if dist > max_dist:
                 continue
 
-            start_head = _heading(tracks, fj, ti, end=False)
+            start_head = _heading(tracks, fj, ti, end=False, pos=pos)
             cos_sim = np.dot(end_head, start_head)
             heading_cost = heading_weight * (1 - cos_sim) / 2 * max_dist
 
@@ -711,22 +785,41 @@ def global_stitch(
 
     out = np.full_like(tracks, np.nan)
     occupied = np.zeros((max_animals, tracks.shape[0]), dtype=bool)
+    # What each slot already holds, as (start, end, start_xy, end_xy) per chain,
+    # so a chain can go to the slot whose animal was last seen nearest to it.
+    slot_chains = [[] for _ in range(max_animals)]
     dropped_chains = 0
     dropped_frames = 0
 
     for n_frames_held, spans, chain in chain_spans:
+        first = min(chain, key=lambda k: frags[k]["start"])
+        last = max(chain, key=lambda k: frags[k]["end"])
+        start, end = frags[first]["start"], frags[last]["end"]
+        start_xy = place(start, frags[first]["track"])
+        end_xy = place(end, frags[last]["track"])
+
+        # Any slot the chain does not collide with could hold it. Taking the
+        # first such slot put a chain the linker could not join onto whichever
+        # animal came first, swapping identities; take the one it continues.
+        best_slot, best_cost = None, np.inf
         for slot in range(max_animals):
             if any(occupied[slot, s:e + 1].any() for s, e in spans):
                 continue
-            for fi_idx in chain:
-                frag = frags[fi_idx]
-                s, e = frag["start"], frag["end"]
-                out[s:e + 1, slot, :, :] = tracks[s:e + 1, frag["track"], :, :]
-                occupied[slot, s:e + 1] = True
-            break
-        else:
+            cost = _continuation_cost(slot_chains[slot], start, end, start_xy, end_xy,
+                                      empty_cost=no_link_cost)
+            if cost < best_cost:
+                best_slot, best_cost = slot, cost
+        if best_slot is None:
             dropped_chains += 1
             dropped_frames += n_frames_held
+            continue
+
+        for fi_idx in chain:
+            frag = frags[fi_idx]
+            s, e = frag["start"], frag["end"]
+            out[s:e + 1, best_slot, :, :] = tracks[s:e + 1, frag["track"], :, :]
+            occupied[best_slot, s:e + 1] = True
+        slot_chains[best_slot].append((start, end, start_xy, end_xy))
 
     log.info(f"  Fragments: {n_frags}, chains: {len(chains)}, "
              f"packed into {max_animals} tracks")
@@ -1241,8 +1334,9 @@ def main():
     log.info("Phase C: Global fragment linking")
     positions, support = body_positions(stitched, node_names, cfg, anchor_idx,
                                         expected=expected)
-    log.info(f"  Placed {np.mean(~np.isnan(positions[:, :, 0])):.1%} of animal-frames, "
-             f"{np.mean(support >= 3):.1%} of them with a heading")
+    placed = ~np.isnan(positions[:, :, 0])
+    log.info(f"  Placed {placed.mean():.1%} of animal-frames, "
+             f"{np.mean(support[placed] >= 3) if placed.any() else 0:.1%} of those with a heading")
     stitched = global_stitch(
         stitched, anchor_idx, max_stitch_gap, stitch_dist, heading_weight,
         no_link_cost, max_animals, positions,

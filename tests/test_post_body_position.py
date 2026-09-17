@@ -197,3 +197,124 @@ def test_metrics_follow_the_body_not_the_anchor(post):
 
     assert df["track0_velocity_px_s"].iloc[1] == pytest.approx(200.0, abs=1.0)
     assert df["track0_parts"].iloc[1] == 4
+
+
+# ── review findings ──────────────────────────────────────────────────────────
+# Each of these reproduces a defect found in review of the first version.
+
+def test_an_anchor_pulled_off_its_body_is_left_out(post):
+    """c3 snapped 25 px sideways still agreed with c1 and c5 through the long
+    skip links, so the old chained grouping reported the displaced point with
+    full support. Every pair must agree now, and c3 disagrees with c2 and c4."""
+    tracks = _tracks(_body())
+    tracks[:, 0, ANCHOR, 1] += 25.0
+    pos, support = post.body_positions(tracks, NODES, CFG, ANCHOR)
+    assert support[0, 0] == 4
+    assert pos[0, 0] == pytest.approx(_body()[ANCHOR], abs=0.5)
+
+
+def test_parts_of_a_neighbour_do_not_join_the_body(post):
+    """c4 and c5 taken from an animal 40 px below agreed with c1 through the
+    long links; the old grouping merged all five and put the animal between."""
+    tracks = _tracks(_body(x=0.0, y=0.0))
+    below = _body(x=0.0, y=40.0)
+    tracks[:, 0, 3, :] = below[3]
+    tracks[:, 0, 4, :] = below[4]
+    pos, support = post.body_positions(tracks, NODES, CFG, ANCHOR)
+    assert support[0, 0] == 3
+    assert pos[0, 0] == pytest.approx(_body(x=0.0, y=0.0)[ANCHOR], abs=1e-3)
+
+
+def test_two_bodies_in_one_track_with_no_anchor_place_nothing(post):
+    """With c3 hidden, a pair from each animal ties: a coin flip between two
+    bodies would teleport the track, so it is left unplaced instead."""
+    tracks = _tracks(_body(x=0.0, y=0.0))
+    below = _body(x=0.0, y=40.0)
+    tracks[:, 0, 3, :] = below[3]
+    tracks[:, 0, 4, :] = below[4]
+    tracks[:, 0, ANCHOR, :] = np.nan
+    pos, support = post.body_positions(tracks, NODES, CFG, ANCHOR)
+    assert support[0, 0] == 0
+    assert np.isnan(pos[0, 0, 0])
+
+
+def test_a_lone_part_other_than_the_anchor_is_not_used(post):
+    """It sits somewhere along the body, so using it moved a still animal by
+    half a body between frames and reported that as speed."""
+    tracks = _tracks(_body(), frames=3)
+    tracks[1, 0, [0, 1, 2, 3], :] = np.nan        # only c5 on the middle frame
+    pos, support = post.body_positions(tracks, NODES, CFG, ANCHOR)
+    assert support[1, 0] == 0
+    assert np.isnan(pos[1, 0, 0])
+
+
+def test_a_bent_body_still_agrees(post):
+    """Shrinking distances are how a body bends, so they must still count."""
+    tracks = _tracks(_body())
+    tracks[:, 0, 4, :] = tracks[:, 0, 3, :] + [0.0, 14.7]    # tail turned 90 degrees
+    pos, support = post.body_positions(tracks, NODES, CFG, ANCHOR)
+    assert support[0, 0] == 5
+
+
+def _two_animals(frames, swap_at, gap=(), hide_anchor=()):
+    """Two animals walking right, A at y=100 and B at y=500. DIPLOMAT resumes
+    them on swapped track ids at `swap_at`; `gap` frames have neither."""
+    tracks = np.full((frames, 2, 5, 2), np.nan, dtype=np.float32)
+    for f in range(frames):
+        if f in gap:
+            continue
+        a, b = _body(x=100.0 + f, y=100.0), _body(x=100.0 + f, y=500.0)
+        tracks[f, 0], tracks[f, 1] = (a, b) if f < swap_at else (b, a)
+    for f in hide_anchor:
+        tracks[f, :, ANCHOR, :] = np.nan
+    return tracks
+
+
+def test_linking_follows_the_body_across_a_hidden_anchor(post):
+    """Fragments were cut on the body but costed on the anchor, so a fragment
+    ending on a hidden-anchor frame could not link and identities swapped."""
+    tracks = _two_animals(60, swap_at=32, gap=(30, 31), hide_anchor=(28, 29, 32, 33))
+    expected, _ = post.expected_link_distances(NODES, CFG)
+    pos, _ = post.body_positions(tracks, NODES, CFG, ANCHOR, expected=expected)
+
+    out = post.global_stitch(tracks, ANCHOR, 30, 200.0, 0.3, 300.0, 2, pos)
+
+    slot_a = int(np.argmin([abs(out[10, s, 0, 1] - 100.0) for s in range(2)]))
+    assert out[45, slot_a, 0, 1] == pytest.approx(100.0, abs=1.0)   # still animal A
+
+
+def test_an_unlinkable_chain_goes_to_the_animal_it_continues(post):
+    """Beyond the linking gap, chains used to fill the first free slot, which
+    handed animal B's later stretch to animal A's track."""
+    tracks = _two_animals(80, swap_at=60, gap=tuple(range(20, 60)))
+    expected, _ = post.expected_link_distances(NODES, CFG)
+    pos, _ = post.body_positions(tracks, NODES, CFG, ANCHOR, expected=expected)
+
+    out = post.global_stitch(tracks, ANCHOR, 30, 200.0, 0.3, 300.0, 2, pos)
+
+    slot_a = int(np.argmin([abs(out[10, s, 0, 1] - 100.0) for s in range(2)]))
+    assert out[70, slot_a, 0, 1] == pytest.approx(100.0, abs=1.0)
+
+
+def test_a_gap_is_not_counted_as_a_jump(post):
+    expected, _ = post.expected_link_distances(NODES, CFG)
+    positions = np.full((100, 1, 2), np.nan, dtype=np.float32)
+    positions[:40, 0] = [100.0, 100.0]
+    positions[60:, 0] = [400.0, 100.0]          # walked there while unseen
+    support = np.where(np.isnan(positions[:, :, 0]), 0, 5).astype(np.int8)
+
+    report = post.track_quality_report(positions, support, expected, fps=20.0)
+
+    assert report.loc[0, "jumps_over_2_bodies"] == 0
+
+
+def test_heading_share_is_of_placed_frames(post):
+    expected, _ = post.expected_link_distances(NODES, CFG)
+    positions = np.full((100, 1, 2), np.nan, dtype=np.float32)
+    positions[:80, 0] = [100.0, 100.0]
+    support = np.where(np.isnan(positions[:, :, 0]), 0, 5).astype(np.int8)
+
+    report = post.track_quality_report(positions, support, expected, fps=20.0)
+
+    assert report.loc[0, "coverage"] == pytest.approx(0.8)
+    assert report.loc[0, "heading_usable"] == pytest.approx(1.0)
