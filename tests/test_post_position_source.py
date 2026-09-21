@@ -90,3 +90,20 @@ def test_files_can_still_be_saved_without_it(post, tmp_path):
     post.save_h5(path, _short(), NODES, ["a0"])
     with h5py.File(path, "r") as fh:
         assert "position_source" not in fh
+
+
+def test_animals_are_named_the_way_the_lab_names_them(post):
+    """DIPLOMAT writes Body1..BodyN; every output of this script says A1..An."""
+    assert post.animal_names(5) == ["A1", "A2", "A3", "A4", "A5"]
+    assert post.animal_names(1) == ["A1"]
+
+
+def test_saved_tracks_carry_the_lab_names(post, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    short = _short(n_frames=3, n_tracks=2)
+    full, source = post.reconstruct_full_timeline(short, {0: 0, 1: 1, 2: 2}, 3,
+                                                  max_interp_frames=2)
+    path = tmp_path / "named.h5"
+    post.save_h5(path, full, NODES, post.animal_names(full.shape[1]), source)
+    with h5py.File(path, "r") as fh:
+        assert [n.decode() for n in fh["track_names"][:]] == ["A1", "A2"]

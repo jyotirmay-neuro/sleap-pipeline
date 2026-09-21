@@ -84,6 +84,16 @@ SOURCE_CODES = {"missing": MISSING, "tracked": TRACKED,
                 "interpolated": INTERPOLATED, "held": HELD}
 
 
+def animal_names(n_tracks: int) -> list:
+    """A1..An, the names the animals are called in the lab.
+
+    DIPLOMAT names its tracks Body1..BodyN in the CSV it writes. Everything this
+    script produces - tracks, metrics, quality - uses the lab's names instead, so
+    figures and tables match how the experiment is described.
+    """
+    return [f"A{i + 1}" for i in range(n_tracks)]
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Config
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1380,6 +1390,7 @@ def main():
         no_link_cost, max_animals, positions,
     )
 
+    track_names = animal_names(stitched.shape[1])
     save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names,
             np.where(_has_position(stitched), TRACKED, MISSING).astype(np.uint8))
     log.info("  Saved: stitched_shortened_tracks.h5")
@@ -1415,6 +1426,8 @@ def _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
     """
     # ── Phase D: Expand to full timeline ──────────────────────────────────
     log.info("Phase D: Expanding to full-length timeline")
+    # Tracks saved before the lab's names were used carry DIPLOMAT's Body1..BodyN.
+    track_names = animal_names(stitched.shape[1])
     remaps = load_frame_remaps(sd)
     if not remaps:
         log.warning("No frame_remap CSVs found — skipping expansion")
