@@ -171,7 +171,7 @@ def test_facing_away_reads_as_180_degrees(run):
 def test_relative_angle_is_signed_by_which_side_the_target_is_on(run):
     """a2 faces up the screen; the object is to its right, so the target is
     clockwise of its heading, which is the negative direction."""
-    rel = run["RELATIVE"]["shelter (object)"][:, 2]
+    rel = run["RELATIVE"]["shelter object"][:, 2]
     assert np.nanmedian(rel) > 0     # heading is anticlockwise of the target
 
 
