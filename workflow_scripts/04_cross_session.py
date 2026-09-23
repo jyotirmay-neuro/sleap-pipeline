@@ -604,13 +604,19 @@ RECORDING_PAIRS = [
 
 def build_groups(available: Sequence[str]) -> Dict[str, List[str]]:
     """The groups asked for, keeping only sessions that are actually present."""
+    # The r2 recordings divide the arena into Target, Control and Neutral, so
+    # "the arena outside the target" is a different place there than in a
+    # session with one dish. Each replicate is therefore its own pair, as asked:
+    # full_block against full_open, full_block_r2 against full_open_r2.
     wanted = {
         "blocked->open (recording)": ["pre_blocked", "post_open"],
         "open->blocked (recording)": ["pre_open", "post_blocked"],
         "blocked phases": ["pre_blocked", "post_blocked"],
         "open phases": ["pre_open", "post_open"],
-        "full blocked": ["full_block", "full_block_r2"],
-        "full open": ["full_open", "full_open_r2"],
+        "full blocked": ["full_block"],
+        "full open": ["full_open"],
+        "full blocked r2": ["full_block_r2"],
+        "full open r2": ["full_open_r2"],
     }
     groups = {}
     for label, members in wanted.items():
@@ -624,6 +630,7 @@ COMPARISONS = [
     ("blocked->open (recording)", "open->blocked (recording)"),
     ("blocked phases", "open phases"),
     ("full blocked", "full open"),
+    ("full blocked r2", "full open r2"),
 ]
 
 
