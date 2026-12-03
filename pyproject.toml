@@ -107,3 +107,8 @@ where = ["src"]
 [tool.setuptools.package-data]
 "sleap_pipeline.argos" = ["LICENSE", "*.pyx"]
 "diplomat" = ["LICENSE"]
+
+[tool.pytest.ini_options]
+# Only the suite. workflow_scripts/archive/ holds a dead patching attempt whose
+# test file needs models that no longer exist.
+testpaths = ["tests"]
