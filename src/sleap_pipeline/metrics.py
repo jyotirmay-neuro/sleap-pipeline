@@ -5,6 +5,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+import shapely
 from scipy.spatial.distance import cdist
 from shapely.geometry import Point, Polygon
 from shapely.prepared import prep
@@ -12,6 +13,57 @@ from shapely.prepared import prep
 from sleap_pipeline.coord_transform import CoordTransform
 from sleap_pipeline.stitcher import bout_stats, count_transitions, discrete_frechet
 from sleap_pipeline.utils import node_idx
+
+
+# ── Signal helpers ────────────────────────────────────────────────────────────
+
+def min_duration_filter(mask: np.ndarray, min_frames: int) -> np.ndarray:
+    """Drop runs of ``True`` shorter than *min_frames* from a boolean array.
+
+    Behavioural states such as freezing or object interaction are only
+    meaningful above a minimum duration; without this filter a state that
+    chatters around its threshold produces hundreds of 1-2 frame "bouts".
+    """
+    mask = np.asarray(mask, dtype=bool)
+    if min_frames <= 1 or mask.size == 0:
+        return mask
+    out = mask.copy()
+    padded = np.concatenate([[False], mask, [False]])
+    edges = np.flatnonzero(padded[1:] != padded[:-1])
+    for s, e in zip(edges[0::2], edges[1::2]):
+        if e - s < min_frames:
+            out[s:e] = False
+    return out
+
+
+def debounce_labels(labels: np.ndarray, min_frames: int) -> np.ndarray:
+    """Collapse label runs shorter than *min_frames* into the preceding label.
+
+    Applied to the per-frame zone assignment so that an animal sitting on a
+    zone boundary does not register hundreds of spurious entries.
+    """
+    labels = np.asarray(labels, dtype=object)
+    if min_frames <= 1 or labels.size == 0:
+        return labels
+    out = labels.copy()
+    changes = np.flatnonzero(out[1:] != out[:-1]) + 1
+    starts = np.concatenate([[0], changes])
+    ends = np.concatenate([changes, [len(out)]])
+    for s, e in zip(starts, ends):
+        if e - s < min_frames and s > 0:
+            out[s:e] = out[s - 1]
+    return out
+
+
+def _rolling_mean_2d(arr: np.ndarray, win: int) -> np.ndarray:
+    """NaN-aware centred rolling mean along axis 0 of an (F, ...) array."""
+    if win <= 1:
+        return arr
+    flat = arr.reshape(len(arr), -1)
+    smoothed = (pd.DataFrame(flat)
+                .rolling(win, center=True, min_periods=1).mean()
+                .to_numpy())
+    return smoothed.reshape(arr.shape)
 
 
 class MetricsCalculator:
@@ -31,16 +83,21 @@ class MetricsCalculator:
         self.zones: dict = {}
         self.objects: dict = {}
         self.zone_boundary_polys: dict = {}
+        # Raw (unprepared) polygons for shapely's vectorised predicates.
+        self.zone_polys: dict = {}
+        self.zone_boundary_raw: dict = {}
         bw = self.mcfg.get("zone_boundary_width_px", 20.0)
         for z in self.acfg.get("zones", []):
             c = np.array(z["coordinates"])[:, ::-1]
             poly = Polygon(c)
             self.zones[z["name"]] = prep(poly)
+            self.zone_polys[z["name"]] = poly
             try:
                 inner = poly.buffer(-bw)
                 if not inner.is_empty:
-                    self.zone_boundary_polys[z["name"]] = prep(
-                        poly.difference(inner))
+                    ring = poly.difference(inner)
+                    self.zone_boundary_polys[z["name"]] = prep(ring)
+                    self.zone_boundary_raw[z["name"]] = ring
             except Exception:
                 pass
         for o in self.acfg.get("objects", []):
@@ -51,7 +108,17 @@ class MetricsCalculator:
                 "centroid": np.array(poly.centroid.coords[0]),
             }
 
-    def compute(self, tracks: np.ndarray):
+    def compute(self, tracks: np.ndarray, movement_ds=None):
+        """Compute all behavioural metrics.
+
+        Parameters
+        ----------
+        tracks : ndarray, shape (F, T, N, 2)
+        movement_ds : xr.Dataset or None
+            Optional movement library Dataset for filtered kinematics.
+            When provided, velocity values in the perframe DataFrame are
+            replaced with movement's speed output (better filtered).
+        """
         accu_sec = float(self.mcfg.get("accustomisation_sec", 0.0))
         accu_frames = int(round(accu_sec * self.fps))
         n_frames = tracks.shape[0]
@@ -64,7 +131,17 @@ class MetricsCalculator:
         tracks_trim = tracks[accu_frames:] if accu_frames < n_frames else tracks
         starting_zones = self._starting_zones(tracks, accu_frames)
 
-        perframe = self._perframe(tracks_trim, frame_offset=accu_frames)
+        # Extract movement kinematics if available
+        _movement_kinematics: dict = {}
+        if movement_ds is not None:
+            try:
+                from sleap_pipeline.movement_bridge import extract_kinematics
+                _movement_kinematics = extract_kinematics(movement_ds)
+            except Exception as exc:
+                logging.debug(f"movement kinematics extraction skipped: {exc}")
+
+        perframe = self._perframe(tracks_trim, frame_offset=accu_frames,
+                                  movement_kinematics=_movement_kinematics)
         interanimal = self._interanimal(tracks_trim, perframe)
         rolling = self._rolling(perframe)
         cumulative = self._cumulative(perframe)
@@ -93,8 +170,56 @@ class MetricsCalculator:
             result[t] = zone
         return result
 
+    def _speed_and_turn(self, thorax: np.ndarray, detected: np.ndarray):
+        """Return (speed_px_s, abs_turn_deg_s, signed_turn_deg_s), each (F, T).
+
+        Speed is a central difference of a lightly smoothed thorax path.  A
+        raw one-frame difference amplifies pose-estimation jitter into
+        hundreds of px/s of phantom velocity, which then swamps any
+        velocity threshold; smoothing over ``speed_smooth_window_s``
+        suppresses that without blurring real locomotion bouts.
+        """
+        win = max(1, int(round(
+            float(self.mcfg.get("speed_smooth_window_s", 0.25)) * self.fps)))
+        smooth = _rolling_mean_2d(thorax, win)              # (F, T, 2)
+        d = np.gradient(smooth, axis=0) * self.fps          # px/s per axis
+        speed = np.linalg.norm(d, axis=2)
+
+        heading = np.arctan2(d[..., 1], d[..., 0])
+        turn = np.diff(heading, axis=0, prepend=heading[:1])
+        turn = (turn + np.pi) % (2 * np.pi) - np.pi          # wrap to +/-pi
+        signed = np.degrees(turn) * self.fps
+        # A heading is undefined when the animal is not moving; suppress the
+        # random turn values that would otherwise dominate the mean.
+        moving = speed > float(self.mcfg.get("heading_min_speed_px_s", 5.0))
+        signed = np.where(moving, signed, 0.0)
+
+        speed = np.where(detected, speed, np.nan)
+        signed = np.where(detected, signed, np.nan)
+        return speed, np.abs(signed), signed
+
+    def _assign_zones(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Vectorised first-match zone label for flat x/y arrays.
+
+        Uses ``intersects_xy`` rather than ``contains``: a point exactly on a
+        zone edge counts as inside.  Wall-hugging animals sit on the arena
+        boundary for most of a session, and strict containment makes their
+        zone label flicker on every frame.
+        """
+        zone = np.full(len(x), "None", dtype=object)
+        valid = ~np.isnan(x)
+        for name, poly in self.zone_polys.items():
+            unset = valid & (zone == "None")
+            if not unset.any():
+                break
+            hit = np.zeros(len(x), dtype=bool)
+            hit[unset] = shapely.intersects_xy(poly, x[unset], y[unset])
+            zone[hit] = name
+        return zone
+
     def _perframe(self, tracks: np.ndarray,
-                  frame_offset: int = 0) -> pd.DataFrame:
+                  frame_offset: int = 0,
+                  movement_kinematics: dict = None) -> pd.DataFrame:
         hi = node_idx(self.node_names, "head", 0)
         ti = node_idx(self.node_names, "thorax", 1)
         ori = self.mcfg.get("orientation_angle", 45.0)
@@ -102,120 +227,107 @@ class MetricsCalculator:
         fvt = self.mcfg.get("freeze_vel_thresh", 1.0)
         vic = self.mcfg.get("interaction_vicinity_px", 50.0)
         n_frames, n_tracks, _, _ = tracks.shape
-        records = []
-        for f in range(n_frames):
-            abs_f = f + frame_offset
-            t_sec = abs_f / self.fps
-            for t in range(n_tracks):
-                th = tracks[f, t, ti]
-                hd = tracks[f, t, hi]
-                if np.isnan(th).any():
-                    continue
-                vel = np.nan
-                if f > 0:
-                    prev = tracks[f - 1, t, ti]
-                    if not np.isnan(prev).any():
-                        vel = float(np.linalg.norm(th - prev)) * self.fps
-                ang_vel = 0.0
-                if f > 1:
-                    p2 = tracks[f - 2, t, ti]
-                    p1 = tracks[f - 1, t, ti]
-                    if not (np.isnan(p2).any() or np.isnan(p1).any()):
-                        v1 = p1 - p2
-                        v2 = th - p1
-                        n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
-                        if n1 > 0 and n2 > 0:
-                            cos_a = np.clip(
-                                np.dot(v1, v2) / (n1 * n2), -1, 1)
-                            ang_vel = float(
-                                np.degrees(np.arccos(cos_a))) * self.fps
-                pt = Point(float(th[0]), float(th[1]))
-                zone = "None"
-                for zname, zpoly in self.zones.items():
-                    if zpoly.contains(pt):
-                        zone = zname
-                        break
-                in_boundary = {}
-                for zname, bpoly in self.zone_boundary_polys.items():
-                    in_boundary[f"in_boundary_{zname}"] = bpoly.contains(pt)
-                row = {
-                    "frame": abs_f, "time_sec": t_sec, "track_id": t,
-                    "x_px": float(th[0]), "y_px": float(th[1]),
-                    "velocity_px_s": vel,
-                    "freezing": (not np.isnan(vel)) and (vel < fvt),
-                    "angular_vel_deg_s": ang_vel,
-                    "zone": zone,
-                    **in_boundary,
-                }
-                vec_body = hd - th
-                norm_body = float(np.linalg.norm(vec_body))
-                for oname, obj in self.objects.items():
-                    dist = float(obj["poly"].distance(pt))
-                    inside = obj["prep"].contains(pt)
-                    in_vic = (not inside) and (dist <= vic)
-                    facing = False
-                    if (norm_body > 0 and not np.isnan(hd).any()
-                            and dist >= hdt):
-                        vo = obj["centroid"] - th
-                        no = float(np.linalg.norm(vo))
-                        if no > 0:
-                            cos_a = float(
-                                np.dot(vec_body, vo) / (norm_body * no))
-                            angle = np.degrees(
-                                np.arccos(np.clip(cos_a, -1, 1)))
-                            facing = angle <= (ori / 2.0)
-                    row[f"dist_{oname}_px"] = dist
-                    row[f"inside_{oname}"] = inside
-                    row[f"in_vicinity_{oname}"] = in_vic
-                    row[f"facing_{oname}"] = facing
-                    row[f"interacting_{oname}"] = inside or (in_vic and facing)
-                records.append(row)
 
-        detected_df = pd.DataFrame(records)
+        thorax = tracks[:, :, ti, :]                       # (F, T, 2)
+        head = tracks[:, :, hi, :]
+        detected = ~np.isnan(thorax).any(axis=2)           # (F, T)
 
-        # Build a full-range template covering every (frame, track_id) combo
-        all_frames = [f + frame_offset for f in range(n_frames)]
-        all_tracks = list(range(n_tracks))
-        template_rows = [
-            {"frame": fr, "track_id": tr, "time_sec": fr / self.fps}
-            for fr in all_frames
-            for tr in all_tracks
-        ]
-        template_df = pd.DataFrame(template_rows)
+        speed, abs_turn, signed_turn = self._speed_and_turn(thorax, detected)
 
-        if detected_df.empty:
-            full_df = template_df.copy()
-            full_df["velocity_px_s"] = 0.0
-            full_df["angular_vel_deg_s"] = 0.0
-            full_df["freezing"] = True
-            full_df["zone"] = "None"
-            full_df["x_px"] = np.nan
-            full_df["y_px"] = np.nan
-            return full_df
+        # Movement-library speed overrides the internal estimate when present.
+        if movement_kinematics and "speed" in movement_kinematics:
+            try:
+                arr = np.asarray(movement_kinematics["speed"])
+                sl = arr[frame_offset:frame_offset + n_frames,
+                         :n_tracks]
+                speed[:len(sl), :sl.shape[1]] = np.where(
+                    detected[:len(sl), :sl.shape[1]], sl, np.nan)
+            except Exception as exc:
+                logging.debug(f"movement speed override skipped: {exc}")
 
-        # Left-merge: every template row gets detected values where available
-        full_df = template_df.merge(
-            detected_df.drop(columns=["time_sec"]),
-            on=["frame", "track_id"],
-            how="left",
-        )
+        # Freezing: below threshold, and sustained for a minimum duration.
+        min_freeze_f = max(1, int(round(
+            float(self.mcfg.get("freeze_min_duration_s", 1.0)) * self.fps)))
+        below = detected & (speed < fvt)
+        freezing = np.zeros_like(below)
+        for t in range(n_tracks):
+            freezing[:, t] = min_duration_filter(below[:, t], min_freeze_f)
 
-        # Zero-fill numeric motion fields for undetected frames
-        full_df["velocity_px_s"] = full_df["velocity_px_s"].fillna(0.0)
-        full_df["angular_vel_deg_s"] = full_df["angular_vel_deg_s"].fillna(0.0)
-        full_df["freezing"] = full_df["freezing"].fillna(True)
-        full_df["zone"] = full_df["zone"].fillna("None")
-        # x_px, y_px intentionally left as NaN for undetected frames
+        # Flatten frame-major so row order matches (frame, track_id).
+        flat_x = thorax[..., 0].ravel()
+        flat_y = thorax[..., 1].ravel()
+        n_rows = flat_x.size
 
-        # Fill boolean flag columns for undetected frames
-        for col in full_df.columns:
-            if any(col.startswith(p) for p in [
-                "in_boundary_", "inside_", "in_vicinity_",
-                "facing_", "interacting_",
-            ]):
-                full_df[col] = full_df[col].fillna(False)
+        zone = self._assign_zones(flat_x, flat_y)
+        zone_min_f = max(1, int(round(
+            float(self.mcfg.get("zone_min_dwell_s", 0.5)) * self.fps)))
+        zone_2d = zone.reshape(n_frames, n_tracks)
+        for t in range(n_tracks):
+            zone_2d[:, t] = debounce_labels(zone_2d[:, t], zone_min_f)
+        zone = zone_2d.ravel()
 
-        return full_df
+        data = {
+            "frame": np.repeat(np.arange(n_frames) + frame_offset, n_tracks),
+            "time_sec": np.repeat(
+                (np.arange(n_frames) + frame_offset) / self.fps, n_tracks),
+            "track_id": np.tile(np.arange(n_tracks), n_frames),
+            "x_px": flat_x,
+            "y_px": flat_y,
+            "detected": detected.ravel(),
+            "velocity_px_s": speed.ravel(),
+            "freezing": freezing.ravel(),
+            "angular_vel_deg_s": abs_turn.ravel(),
+            "turn_rate_deg_s": signed_turn.ravel(),
+            "zone": zone,
+        }
+
+        valid = ~np.isnan(flat_x)
+        for zname, ring in self.zone_boundary_raw.items():
+            col = np.zeros(n_rows, dtype=bool)
+            col[valid] = shapely.intersects_xy(
+                ring, flat_x[valid], flat_y[valid])
+            data[f"in_boundary_{zname}"] = col
+
+        if self.objects:
+            body = (head - thorax).reshape(n_rows, 2)
+            body_norm = np.linalg.norm(body, axis=1)
+            min_int_f = max(1, int(round(
+                float(self.mcfg.get("interaction_min_duration_s", 0.5))
+                * self.fps)))
+            pts = shapely.points(np.where(valid, flat_x, 0.0),
+                                 np.where(valid, flat_y, 0.0))
+            for oname, obj in self.objects.items():
+                dist = np.full(n_rows, np.nan)
+                dist[valid] = shapely.distance(obj["poly"], pts[valid])
+                inside = np.zeros(n_rows, dtype=bool)
+                inside[valid] = shapely.intersects_xy(
+                    obj["poly"], flat_x[valid], flat_y[valid])
+                in_vic = (~inside) & (dist <= vic)
+
+                to_obj = obj["centroid"] - np.column_stack([flat_x, flat_y])
+                to_norm = np.linalg.norm(to_obj, axis=1)
+                denom = body_norm * to_norm
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    cos_a = np.where(
+                        denom > 0,
+                        (body * to_obj).sum(axis=1) / denom, np.nan)
+                angle = np.degrees(np.arccos(np.clip(cos_a, -1, 1)))
+                facing = np.nan_to_num(angle, nan=180.0) <= (ori / 2.0)
+                facing &= (body_norm > 0) & (dist >= hdt) & valid
+
+                interacting = inside | (in_vic & facing)
+                inter_2d = interacting.reshape(n_frames, n_tracks)
+                for t in range(n_tracks):
+                    inter_2d[:, t] = min_duration_filter(
+                        inter_2d[:, t], min_int_f)
+
+                data[f"dist_{oname}_px"] = dist
+                data[f"inside_{oname}"] = inside
+                data[f"in_vicinity_{oname}"] = in_vic
+                data[f"facing_{oname}"] = facing
+                data[f"interacting_{oname}"] = inter_2d.ravel()
+
+        return pd.DataFrame(data)
 
     def _interanimal(self, tracks: np.ndarray,
                      perframe: pd.DataFrame) -> pd.DataFrame:
@@ -359,8 +471,10 @@ class MetricsCalculator:
             c = {
                 "frame": sub["frame"], "time_sec": sub["time_sec"],
                 "track_id": t,
+                # Distance accrues only over detected frames; a tracking gap
+                # contributes nothing rather than a fabricated zero.
                 "cum_distance_px": (
-                    sub["velocity_px_s"] / self.fps).cumsum(),
+                    sub["velocity_px_s"].fillna(0.0) / self.fps).cumsum(),
                 "cum_freeze_time_s": (
                     sub["freezing"].astype(float) / self.fps).cumsum(),
             }
@@ -384,6 +498,10 @@ class MetricsCalculator:
         for t in df["track_id"].unique():
             sub = df[df["track_id"] == t].sort_values("frame")
             cum = cum_df[cum_df["track_id"] == t].sort_values("frame")
+            det = (sub["detected"].to_numpy(dtype=bool)
+                   if "detected" in sub.columns
+                   else np.ones(len(sub), dtype=bool))
+            n_det = int(det.sum())
             row = {"track_id": t}
             if starting_zones:
                 row["starting_zone"] = starting_zones.get(t, "None")
@@ -393,10 +511,20 @@ class MetricsCalculator:
             row["total_freeze_time_s"] = (
                 float(cum["cum_freeze_time_s"].iloc[-1]) if len(cum)
                 else np.nan)
-            row["total_frames_detected"] = len(sub)
+            row["total_frames"] = len(sub)
+            row["total_frames_detected"] = n_det
+            # Every rate/fraction below is scaled by this; a session with 60%
+            # coverage cannot be compared to one with 99% without it.
+            row["detection_coverage"] = n_det / max(len(sub), 1)
             row["session_duration_s"] = (
                 float(sub["time_sec"].max() - sub["time_sec"].min())
                 if len(sub) > 1 else np.nan)
+            row["mean_velocity_px_s"] = float(
+                np.nanmean(sub["velocity_px_s"].to_numpy(dtype=float))
+            ) if n_det else np.nan
+            row["freeze_frac"] = (
+                float(sub["freezing"].to_numpy(dtype=bool)[det].mean())
+                if n_det else np.nan)
             fb = bout_stats(sub["freezing"].values)
             row["freeze_bout_count"] = fb["count"]
             row["freeze_mean_duration_s"] = fb["mean_dur"] / self.fps
@@ -404,8 +532,11 @@ class MetricsCalculator:
             for zname in self.zones:
                 in_z = sub["zone"] == zname
                 row[f"time_{zname}_s"] = float(in_z.sum()) / self.fps
+                # Fraction of *detected* time, so tracking gaps do not read
+                # as time spent outside every zone.
                 row[f"time_{zname}_frac"] = (
-                    float(in_z.sum()) / max(len(sub), 1))
+                    float(in_z.to_numpy(dtype=bool)[det].mean())
+                    if n_det else np.nan)
                 row[f"entries_{zname}"] = int(
                     count_transitions(in_z.values))
                 fe = sub.loc[in_z, "time_sec"]
