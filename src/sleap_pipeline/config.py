@@ -58,7 +58,7 @@ DEFAULTS: dict = {
         "kernel_width": 21,
         "threshold": 10,
         "min_area": 100,
-        "max_frames_per_chunk": 50000,
+        "max_frames_per_chunk": None,   # null = one chunk for DIPLOMAT, 50000 for SLEAP
         "output_format": "MJPG",
     },
     # Step 4: SLEAP Inference
@@ -135,6 +135,9 @@ DEFAULTS: dict = {
         # correction editor shows the identities the metrics use.
         "apply_stitch_identities": True,
         "refinement_kernel_size": 5,
+        # Fast disk for the .dipui while a chunk tracks (moved beside the
+        # predictions afterwards). null = write it beside the video.
+        "dipui_dir": None,
         # Tracking settings, passed to the predictor verbatim. Stated
         # explicitly so a DIPLOMAT release cannot silently change behaviour.
         # These match DIPLOMAT 0.4.x defaults except include_skeleton — see
@@ -149,6 +152,11 @@ DEFAULTS: dict = {
             "sparse_upscale_spread": 0.1,
             "relaxed_maximum_radius": 0,
             "segment_size": 1000,
+            # Anchor segments on frames where some animals are out of view.
+            # DIPLOMAT otherwise accepts only frames with every animal
+            # detected; on recordings that show part of an arena none
+            # qualify, and the whole session runs from one anchor on one core.
+            "partial_fix_frames": True,
             "assignment_algorithm": "hungarian",
             "outlier_threshold": 3.0,
             # Must stay disk-backed: the .dipui that `diplomat interact` needs
@@ -188,20 +196,30 @@ DEFAULTS: dict = {
                 ["MITViterbi", {
                     "standard_deviation": "auto",
                     "amplitude": 1,
-                    "lowest_value": 0,
-                    "obscured_probability": 1e-08,
+                    # Occlusion handling, from the workflow scripts
+                    # (2026-09-15): a floor under every transition so a hidden
+                    # animal can be picked up where it reappears (0 forbade
+                    # it), and enough weight on the obscured state that a
+                    # covered part is not forced onto the nearest wrong
+                    # detection (1e-8 did that).
+                    "lowest_value": 1e-06,
+                    "obscured_probability": 0.2,
                     "enter_state_probability": 1e-12,
                     "enter_state_exit_probability": 0.9999,
-                    "obscured_survival_max": 50,
+                    "obscured_survival_max": 200,
                     "gaussian_plateau": None,
                     "square_distances": False,
                     "lowest_skeleton_score": float("-inf"),
-                    "occluded_transition_probability": 0.5,
+                    "occluded_transition_probability": 0.7,
                     # Deliberate deviation from DIPLOMAT's default of True.
                     # CreateSkeleton learns skeletal distances over the whole
                     # video; on long, sparse input those statistics degrade and
                     # this term then suppresses correct candidates. Measured on
                     # a 9948-frame video: 0.74 -> 4.14 bodies/frame with it off.
+                    # 0.01 goes with part_weights null (distances learned
+                    # from the video). With labelled part_weights in
+                    # CreateSkeleton the prior can be firm: 9.0 on the 5-node
+                    # recording_rl models. Never use 9.0 with null weights.
                     "include_skeleton": True,
                     "skeleton_weight": 0.01,
                 }],

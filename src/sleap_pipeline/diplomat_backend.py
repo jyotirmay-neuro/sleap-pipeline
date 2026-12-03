@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - surfaced properly in _require_diplomat
 
 import logging
 import shutil
+import time
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -119,20 +120,28 @@ def _video_fps(video: Path, fallback: float) -> float:
     return probe_fps(video, fallback)
 
 
-def _collect_outputs(chunk: Path, csv_dest: Path) -> Optional[Path]:
-    """Move DIPLOMAT's CSV (and .dipui, if any) out of the video directory.
+def raw_csv_path(csv_path: Path) -> Path:
+    """The tracker's own CSV, kept because ``diplomat interact`` saves over the original."""
+    return csv_path.with_name(csv_path.stem + ".raw.csv")
+
+
+def _collect_outputs(chunk: Path, csv_dest: Path,
+                     dipui_path: Optional[Path] = None,
+                     started_at: Optional[float] = None,
+                     ) -> Tuple[Optional[Path], bool]:
+    """Move DIPLOMAT's CSV and ``.dipui`` out of the video directory.
 
     DIPLOMAT names its output ``<video>.diplomat_<Predictor><suffix>.csv`` and
-    writes it beside the video, resolving symlinks first — so look next to both
-    the given path and its real location.
+    writes it beside the video, resolving symlinks first, so both the given path
+    and its real location are searched. A copy of the CSV is kept as
+    ``chunk_NNN.raw.csv``: ``diplomat interact`` saves its corrections over the
+    original and keeps no copy. Returns the CSV (None if there was none) and
+    whether the state file is now beside it.
     """
+    from sleap_pipeline.dipui_store import collect_state_file, video_dirs
+
     csv_dest.parent.mkdir(parents=True, exist_ok=True)
-
-    search_dirs = [chunk.parent]
-    real_parent = chunk.resolve().parent
-    if real_parent != chunk.parent:
-        search_dirs.append(real_parent)
-
+    search_dirs = video_dirs(chunk)
     produced = []
     for d in search_dirs:
         produced += list(d.glob(f"{chunk.name}.diplomat_*.csv"))
@@ -140,22 +149,15 @@ def _collect_outputs(chunk: Path, csv_dest: Path) -> Optional[Path]:
     produced = sorted({p.resolve(): p for p in produced}.values(),
                       key=lambda p: p.stat().st_mtime)
     if not produced:
-        return None
+        return None, False
+    if len(produced) > 1:
+        logging.warning(f"  several CSVs for {chunk.name}, taking the newest: "
+                        f"{[p.name for p in produced]}")
 
     shutil.move(str(produced[-1]), str(csv_dest))
-
-    # The .dipui only exists when storage_mode is disk-backed; it is what
-    # `diplomat interact` reloads, so keep it next to the CSV.
-    for d in search_dirs:
-        found = sorted(d.glob(f"{chunk.stem}*.dipui"))
-        if found:
-            try:
-                shutil.move(str(found[0]), str(csv_dest.with_suffix(".dipui")))
-            except OSError as exc:
-                logging.warning(f"  could not keep .dipui: {exc}")
-            break
-
-    return csv_dest
+    shutil.copy2(csv_dest, raw_csv_path(csv_dest))
+    kept = collect_state_file(chunk, csv_dest.with_suffix(".dipui"), dipui_path, started_at)
+    return csv_dest, kept
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -205,6 +207,12 @@ def run(chunk_videos: List[Path], output_dir: Path, cfg: dict,
     dip_dir = output_dir / "diplomat"
     dip_dir.mkdir(parents=True, exist_ok=True)
 
+    from sleap_pipeline import dipui_store
+    fast_dir = dipui_store.prepare_dir(dc.get("dipui_dir"), output_dir)
+    if predictor_settings.pop("dipui_file", None):
+        logging.warning("  ignoring diplomat.predictor_settings.dipui_file: "
+                        "the pipeline sets it per chunk (see diplomat.dipui_dir)")
+
     if str(predictor_settings.get("storage_mode", "hybrid")).lower() == "memory":
         logging.warning(
             "  diplomat.predictor_settings.storage_mode is 'memory': no .dipui "
@@ -222,22 +230,50 @@ def run(chunk_videos: List[Path], output_dir: Path, cfg: dict,
         output_slp = pred_dir / f"{stem}.predictions.slp"
         csv_dest = dip_dir / f"{stem}.csv"
 
+        dipui_path = dipui_store.state_file_path(vid, output_dir.name, fast_dir)
         if output_slp.exists() and output_slp.stat().st_size > 0:
             logging.info(f"  [{i+1}/{len(chunk_videos)}] {stem}: exists — skipping")
+            dipui_store.retry_collection(vid, csv_dest.with_suffix(".dipui"), dipui_path)
             slp_outputs.append(output_slp)
             skipped += 1
             continue
+
+        # Hybrid storage writes the state file only once every frame is
+        # tracked, so running out of room there throws away the whole chunk
+        # after all of its GPU time.
+        needed = dipui_store.state_file_bytes(vid)
+        short = dipui_store.space_shortfalls(
+            needed, {"state file": fast_dir or vid.parent, "predictions": dip_dir})
+        if short:
+            for why in short:
+                logging.error(f"  {stem}: skipped — {why}")
+            errors += 1
+            continue
+        lock = dipui_store.claim_state_file(dipui_path, needed)
+        if lock is None:
+            held = dipui_store.read_claim(dipui_store.lock_path(dipui_path))
+            why = ("its state from an earlier run still awaits its move"
+                   if held.get("state") == dipui_store.AWAITING
+                   else "another run is writing it")
+            logging.error(f"  {stem}: skipped — {dipui_path.name} is held ({why})")
+            errors += 1
+            continue
+        if dipui_path.exists():
+            logging.info(f"  removing the state file of an earlier run: {dipui_path}")
+            dipui_path.unlink()
 
         msg = f"  [{i+1}/{len(chunk_videos)}] {stem}: DIPLOMAT tracking"
         logging.info(msg)
         if progress_callback:
             progress_callback(msg)
 
-        # Pin the .dipui next to the video so it can be found deterministically;
-        # left unset, the predictor appends a timestamp to the stem.
+        # Pin the .dipui so it can be found deterministically; left unset, the
+        # predictor appends a timestamp to the stem.
         settings = dict(predictor_settings)
-        settings["dipui_file"] = str(vid.with_suffix(".dipui"))
+        settings["dipui_file"] = str(dipui_path)
 
+        started_at = time.time()
+        kept = False
         try:
             diplomat.track_with(
                 config=models,
@@ -248,6 +284,7 @@ def run(chunk_videos: List[Path], output_dir: Path, cfg: dict,
                 predictor_settings=settings,
                 **extra,
             )
+            csv_path, kept = _collect_outputs(vid, csv_dest, dipui_path, started_at)
         except SystemExit as exc:
             # DIPLOMAT exits rather than raising when no frontend matches.
             logging.error(f"  {stem}: DIPLOMAT exited (code {exc.code})")
@@ -257,8 +294,12 @@ def run(chunk_videos: List[Path], output_dir: Path, cfg: dict,
             logging.error(f"  {stem}: DIPLOMAT failed — {type(exc).__name__}: {exc}")
             errors += 1
             continue
+        finally:
+            # Held until the state file is collected, so nothing removes it in
+            # between; a failed move leaves it marked for the next run.
+            dipui_store.release(lock, dipui_path, kept,
+                                csv_dest.with_suffix(".dipui"))
 
-        csv_path = _collect_outputs(vid, csv_dest)
         if csv_path is None:
             logging.error(f"  {stem}: DIPLOMAT produced no CSV")
             errors += 1

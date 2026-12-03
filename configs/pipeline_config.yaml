@@ -75,7 +75,9 @@ motion_detection:
   kernel_width:           21       # Gaussian blur kernel size (must be odd).
   threshold:              10       # Frame-difference pixel threshold for motion.
   min_area:               100      # Minimum contour area (px²) to count as motion.
-  max_frames_per_chunk:   50000    # Max frames per output chunk before splitting.
+  max_frames_per_chunk:   null     # Frames per chunk before splitting. null = one chunk for
+                                   #   DIPLOMAT (it segments internally, and one .dipui per
+                                   #   chunk means correcting chunk by chunk), 50000 for SLEAP.
   output_format:          "MJPG"   # FourCC codec for motion-shortened chunks.
 
 
@@ -249,6 +251,14 @@ diplomat:
   # data to re-solve, so they are recomputed after correction instead.
   apply_stitch_identities: true
 
+  # Fast disk (SSD/NVMe) for the .dipui while a chunk tracks. Disk-backed
+  # storage rewrites its bookkeeping constantly: a 4.5 GB state cost 1.5 TB of
+  # writes, slower than the tracking itself on a spinning disk. The file is
+  # moved beside the predictions when the chunk finishes. Runs sharing the
+  # directory claim their files, reserve space, and reclaim what crashed runs
+  # left. null = write it beside the video.
+  dipui_dir: null
+
   # ── Tracking ────────────────────────────────────────────────────────────────
   # Passed to the predictor verbatim. Every value is stated explicitly so a
   # future DIPLOMAT release cannot silently change results. These match
@@ -289,6 +299,11 @@ diplomat:
     # 1000 gave fewer track fragments than 200 in every cell (49 vs 64 at
     # cap500/skelOff, 43 vs 72 at cap2000/skel0.01) for a small coverage cost.
     segment_size:            1000
+    # Anchor segments on frames where some animals are out of view. DIPLOMAT
+    # otherwise accepts only frames with every animal detected; on recordings
+    # showing part of an arena none qualify, and the whole session runs from
+    # one anchor on one core, carrying its errors the full length.
+    partial_fix_frames:      true
     assignment_algorithm:    hungarian   # hungarian (optimal) | greedy (faster)
     outlier_threshold:       3.0     # z-score for skeletal-distance outliers
 
@@ -329,15 +344,20 @@ diplomat:
       - - MITViterbi
         - standard_deviation:             auto   # 'auto' uses OptimizeStandardDeviation
           amplitude:                      1
-          lowest_value:                   0
-          obscured_probability:           1.0e-08
+          # Occlusion handling (workflow scripts, 2026-09-15). A floor under
+          # every transition lets a hidden animal be picked up where it
+          # reappears (0 made that impossible); a real obscured-state prior
+          # stops a covered part being forced onto the nearest wrong detection
+          # (1e-8 did that); more survivors keep enough hidden candidates.
+          lowest_value:                   1.0e-06
+          obscured_probability:           0.2
           enter_state_probability:        1.0e-12
           enter_state_exit_probability:   0.9999
-          obscured_survival_max:          50     # candidates kept per frame
+          obscured_survival_max:          200    # candidates kept per frame
           gaussian_plateau:               null
           square_distances:               false
           lowest_skeleton_score:          -.inf
-          occluded_transition_probability: 0.5
+          occluded_transition_probability: 0.7
 
           # Deliberate deviation from DIPLOMAT's default of true.
           # CreateSkeleton learns skeletal distances across the WHOLE video; on
@@ -362,7 +382,10 @@ diplomat:
           # orientation all depend on this geometry being right.
           #
           # Weight matters: 0.05 was measured as harmful (bodies/frame 3.99 ->
-          # 2.18). 0.01 is the only interior value tested so far.
+          # 2.18) with distances LEARNED from the video (part_weights null).
+          # With labelled part_weights in CreateSkeleton the prior can be
+          # firm: 9.0 held the body together on the 5-node recording_rl models.
+          # The two go together: never use 9.0 with part_weights null.
           include_skeleton: true
           skeleton_weight:  0.01
 # ── Step 5: Stitch + Merge ────────────────────────────────────────────────────

@@ -637,7 +637,10 @@ def load_diplomat_csv(
             tracks[:, ti, ni, 0] = df[(track, node, "x")].values
             tracks[:, ti, ni, 1] = df[(track, node, "y")].values
             if (track, node, "likelihood") in df.columns:
-                weak = df[(track, node, "likelihood")].values <= likelihood_threshold
+                lh = pd.to_numeric(df[(track, node, "likelihood")], errors="coerce").values
+                # NaN compares False either way; a point with no likelihood is
+                # not a detection, so test for "above", not "at or below".
+                weak = ~(lh > likelihood_threshold)
                 tracks[weak, ti, ni, :] = np.nan
 
     logging.info(

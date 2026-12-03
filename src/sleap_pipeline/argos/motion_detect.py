@@ -310,6 +310,18 @@ def motion_capture(input_path: str,
 # Convenience wrapper matching step03's expected interface
 # ---------------------------------------------------------------------------
 
+def _chunk_frames(cfg: dict) -> int:
+    """Frames per output chunk; 0 = never split.
+
+    DIPLOMAT segments internally and writes one ``.dipui`` per run, which the
+    correction tools open one at a time, so by default it gets one chunk.
+    """
+    value = (cfg.get("motion_detection", {}) or {}).get("max_frames_per_chunk")
+    if value is None:
+        return 0 if cfg.get("tracking_backend", "diplomat") == "diplomat" else 50000
+    return int(value)
+
+
 def run_motion_detection(video_path: Path,
                          output_dir: Path,
                          cfg: dict,
@@ -356,7 +368,7 @@ def run_motion_detection(video_path: Path,
         input_path=str(video_path),
         output_path=f"{output_stem}.avi",
         codec=mc.get("output_format", "MJPG"),
-        max_frames=mc.get("max_frames_per_chunk", 50000),
+        max_frames=_chunk_frames(cfg),
         threshold=mc.get("threshold", 10),
         min_area=mc.get("min_area", 100),
         kernel_width=mc.get("kernel_width", 21),

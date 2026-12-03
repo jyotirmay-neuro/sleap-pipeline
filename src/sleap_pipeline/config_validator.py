@@ -93,8 +93,8 @@ STEP_VALIDATIONS: Dict[int, List[ConfigRule]] = {
             "motion_detection.min_area must be a positive integer"),
         ConfigRule(
             "motion_detection.max_frames_per_chunk",
-            _is_positive_int,
-            "motion_detection.max_frames_per_chunk must be a positive integer"),
+            lambda v: v is None or _is_positive_int(v),
+            "motion_detection.max_frames_per_chunk must be a positive integer or null"),
     ],
     4: [
         ConfigRule(
@@ -273,6 +273,65 @@ def _validate_step4_diplomat(cfg: dict) -> List[str]:
             f"diplomat.predictor_settings.storage_mode must be disk, hybrid or "
             f"memory, got {storage!r}")
 
+    errs.extend(validate_diplomat_settings(dc))
+    return errs
+
+
+def validate_diplomat_settings(dc: dict) -> List[str]:
+    """Check predictor_settings against DIPLOMAT's own setting specs.
+
+    Catches unknown keys, wrong types and out-of-range values before a long
+    tracking run does (ported from workflow_scripts/diagnostics/validate_config.py).
+    Returns nothing when DIPLOMAT cannot be imported: that failure is reported
+    when Step 4 starts.
+    """
+    settings = dict(dc.get("predictor_settings") or {})
+    settings.pop("dipui_file", None)            # set by the pipeline per chunk
+    try:
+        import torchvision  # noqa: F401  (import-order guard, see diplomat_backend)
+    except ImportError:
+        pass
+    try:
+        from diplomat.processing import Config, get_predictor
+        from diplomat.predictors.fpe import frame_passes
+        from diplomat.predictors.fpe.frame_pass import FramePass
+        from diplomat.utils.pluginloader import load_plugin_classes
+    except Exception:
+        return []
+
+    name = dc.get("predictor") or "SegmentedFramePassEngine"
+    errs = []
+    try:
+        spec = get_predictor(name).get_settings()
+    except Exception as exc:
+        return [f"diplomat.predictor {name!r} is not a DIPLOMAT predictor ({exc})"]
+    unknown = [k for k in settings if k not in spec]
+    if unknown:
+        errs.append(f"diplomat.predictor_settings: unknown to {name}: {unknown}")
+    else:
+        try:
+            Config(dict(settings), spec)
+        except Exception as exc:
+            errs.append(f"diplomat.predictor_settings: {type(exc).__name__}: {exc}")
+
+    passes = {p.get_name(): p for p in load_plugin_classes(frame_passes, FramePass)}
+    for group in ("full_passes", "segmented_passes"):
+        for entry in settings.get(group, []) or []:
+            pname = entry if isinstance(entry, str) else entry[0]
+            sub = {} if isinstance(entry, str) else (entry[1] if len(entry) > 1 and entry[1] else {})
+            if pname not in passes:
+                errs.append(f"diplomat.predictor_settings.{group}: unknown pass {pname!r}")
+                continue
+            pspec = passes[pname].get_config_options() or {}
+            bad = [k for k in sub if k not in pspec]
+            if bad:
+                errs.append(f"diplomat.predictor_settings.{group}/{pname}: unknown settings {bad}")
+                continue
+            try:
+                Config(dict(sub), pspec)
+            except Exception as exc:
+                errs.append(f"diplomat.predictor_settings.{group}/{pname}: "
+                            f"{type(exc).__name__}: {exc}")
     return errs
 
 

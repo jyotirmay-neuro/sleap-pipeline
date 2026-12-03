@@ -127,7 +127,7 @@ CONFIG_METADATA: Dict[str, dict] = {
         "type": "int", "range": ">0",
     },
     "motion_detection.max_frames_per_chunk": {
-        "description": "Max frames per output chunk before splitting",
+        "description": "Frames per chunk before splitting (null = auto: 1 chunk for DIPLOMAT)",
         "type": "int", "range": ">0",
     },
     "motion_detection.output_format": {
