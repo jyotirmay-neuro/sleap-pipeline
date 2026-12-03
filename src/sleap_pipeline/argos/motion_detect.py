@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 
 from sleap_pipeline.argos.video_utils import find_contours, get_video_fps
+from sleap_pipeline.utils import probe_fps as _probe_fps
 
 # ---------------------------------------------------------------------------
 # Try to import Cython-accelerated functions; fall back to pure Python
@@ -169,14 +170,10 @@ def motion_capture(input_path: str,
     if not cap.isOpened():
         raise IOError(f"Could not open video: {input_path}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = _probe_fps(input_path, fallback=30.0)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-    if fps <= 0:
-        fps = 30.0
-        logging.warning(f"Could not detect FPS; defaulting to {fps}")
 
     logging.info(
         f"Motion capture: {input_path} "

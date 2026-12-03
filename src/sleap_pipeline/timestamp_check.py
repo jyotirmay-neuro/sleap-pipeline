@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from sleap_pipeline.utils import probe_fps as _probe_fps
 
 try:
     import pytesseract
@@ -187,7 +188,7 @@ def extract_timestamps(video_path: Path,
         raise IOError(f"Could not open video: {video_path}")
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = _probe_fps(video_path)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 

@@ -1,7 +1,10 @@
 """Shared utility functions: sorting, logging, directory setup, helpers."""
 
+import json as _json
 import logging
 import re
+import shutil
+import subprocess
 import warnings
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -78,6 +81,8 @@ def make_output_dirs(base: Path) -> dict:
         "ethogram": base / "plots" / "ethogram",
         "velocity": base / "plots" / "velocity",
         "interanimal": base / "plots" / "interanimal",
+        "cumulative": base / "plots" / "cumulative",
+        "rolling": base / "plots" / "rolling",
         "custom": base / "plots" / "custom",
         "config": base / "config",
         "logs": base / "logs",
@@ -102,6 +107,49 @@ def count_video_frames(path: Path) -> int:
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
     return max(n, 0)
+
+
+def probe_fps(video_path: Path, fallback: float = 30.0) -> float:
+    """Return the true recorded FPS of *video_path*.
+
+    Resolution order: ffprobe r_frame_rate → ffprobe avg_frame_rate →
+    cv2.CAP_PROP_FPS → *fallback*.  The config fallback is used only when
+    all detection methods fail.
+    """
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            result = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+                 "-print_format", "json", str(video_path)],
+                capture_output=True, text=True, timeout=15)
+            if result.returncode == 0:
+                streams = _json.loads(result.stdout).get("streams", [{}])
+                for key in ("r_frame_rate", "avg_frame_rate"):
+                    raw = (streams[0].get(key, "") if streams else "")
+                    if "/" in raw:
+                        num, den = raw.split("/")
+                        if int(den) != 0:
+                            fps = float(num) / float(den)
+                            if 1.0 < fps < 1000.0:
+                                logging.debug(
+                                    f"FPS (ffprobe {key}): {fps:.4f}  [{Path(video_path).name}]")
+                                return fps
+        except Exception as exc:
+            logging.debug(f"ffprobe failed ({exc}), falling back to cv2")
+    try:
+        cap = cv2.VideoCapture(str(video_path))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        cap.release()
+        if fps and 1.0 < fps < 1000.0:
+            logging.debug(f"FPS (cv2): {fps:.4f}  [{Path(video_path).name}]")
+            return fps
+    except Exception:
+        pass
+    logging.warning(
+        f"Could not detect FPS from {Path(video_path).name} — using fallback {fallback}")
+    return fallback
 
 
 def extract_arena_frame(video_path: Path, frame_index: int,

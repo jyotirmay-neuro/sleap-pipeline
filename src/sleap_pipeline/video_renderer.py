@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from sleap_pipeline.coord_transform import CoordTransform
-from sleap_pipeline.utils import FFMPEG_EXE, node_idx
+from sleap_pipeline.utils import FFMPEG_EXE, node_idx, probe_fps
 
 
 class LabelledVideoRenderer:
@@ -58,7 +58,7 @@ class LabelledVideoRenderer:
 
         orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        src_fps = cap.get(cv2.CAP_PROP_FPS) or self.fps
+        src_fps = probe_fps(self.video_path, fallback=self.fps)
         n_src = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         if self.arena_crop and not self.transform.no_crop:

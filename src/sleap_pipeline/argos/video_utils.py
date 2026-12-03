@@ -13,6 +13,7 @@ OpenCV version detection. Derived from ``argos.caputil``.
 import sys
 
 import cv2
+from sleap_pipeline.utils import probe_fps as _probe_fps
 
 CV2_MAJOR, CV2_MINOR, _ = cv2.__version__.split(".")
 CV2_MAJOR = int(CV2_MAJOR)
@@ -39,7 +40,7 @@ def get_video_fps(fname: str):
     cap = cv2.VideoCapture(fname)
     if not cap.isOpened():
         raise IOError(f"Could not open video file: {fname}")
-    fps = cap.get(cv2.CAP_PROP_FPS)
+    fps = _probe_fps(fname)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
