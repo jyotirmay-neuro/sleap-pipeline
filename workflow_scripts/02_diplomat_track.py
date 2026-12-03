@@ -125,6 +125,10 @@ AWAITING = "awaiting-collection"   # tracked, but the state file is still to be 
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # Windows interprets kill(pid, 0) as termination, unlike POSIX.
+        import psutil
+        return pid > 0 and psutil.pid_exists(pid)
     try:
         os.kill(pid, 0)
     except (ProcessLookupError, ValueError, OverflowError):

@@ -75,3 +75,15 @@ def test_registry_exposes_callable():
     meta = dict(list_reference_scripts())["circadian_locomotion"]
     assert "compute_circadian" in meta["callable_import"]
     assert "fps=FPS" in meta["callable_example"]
+
+
+def test_windows_pid_probe_never_sends_a_signal(monkeypatch):
+    import os
+    from sleap_pipeline import dipui_store
+    if os.name != "nt":
+        pytest.skip("Windows process probe")
+    def forbidden(*args):
+        raise AssertionError("Liveness check sent a signal")
+    monkeypatch.setattr(dipui_store.os, "kill", forbidden)
+    assert dipui_store._pid_alive(os.getpid())
+    assert not dipui_store._pid_alive(-1)
