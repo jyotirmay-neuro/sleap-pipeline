@@ -235,6 +235,20 @@ def main(argv=None) -> int:
     if args.figures:
         return _cmd_figures(exp, args)
 
+    if getattr(args, "coupling", None):
+        from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
+        try:
+            written = ExperimentAnalyzer(exp).run_coupling(args.coupling, args.pyspi)
+        except (FileNotFoundError, ImportError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        for name, path in written.items():
+            print(f"{name:<22} {path}")
+        return 0
+
+    if getattr(args, "tune_linking", None):
+        return _cmd_tune_linking(exp, args)
+
     if args.stitch_qc:
         from sleap_pipeline.stitch_qc import StitchQCReport, QC_FILENAME
         from rich.console import Console
@@ -491,6 +505,43 @@ def _cmd_open_notebook(exp, target: str) -> int:
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def _cmd_tune_linking(exp, args) -> int:
+    """Optuna search over the linking settings; reports, never edits the config."""
+    from sleap_pipeline.config import load_with_override
+    from sleap_pipeline.tuning import PARAMS, optuna_available, tune_session
+
+    if not optuna_available():
+        print("Error: Optuna is not installed: pip install optuna "
+              "(or pip install -e .[tuning])", file=sys.stderr)
+        return 1
+    try:
+        videos = exp.resolve_selection(args.tune_linking)
+    except Exception as exc:
+        print(f"Bad --tune-linking selection '{args.tune_linking}': {exc}", file=sys.stderr)
+        return 1
+    if not videos:
+        print(f"No videos matched '{args.tune_linking}'.", file=sys.stderr)
+        return 1
+    opts = {"trials": args.trials} if args.trials else {}
+    for entry in videos:
+        vid_id = entry["id"]
+        cfg = load_with_override(exp.shared_config_path(), exp.video_override_path(vid_id))
+        try:
+            table, path = tune_session(exp.get_video_dir(vid_id), cfg, opts)
+        except Exception as exc:
+            print(f"{vid_id}: {exc}", file=sys.stderr)
+            continue
+        best, current = table.iloc[0], table[table["is_current_config"]].iloc[0]
+        print(f"{vid_id}: {len(table)} trials -> {path}")
+        print(f"  {'setting':<20} {'current':>10} {'best':>10}")
+        for name in PARAMS:
+            print(f"  {name:<20} {current[name]:>10.4g} {best[name]:>10.4g}")
+        for name in ("cost", "packed_joins", "jumps", "duplicate_sec", "lost_sec"):
+            print(f"  {name:<20} {current[name]:>10.4g} {best[name]:>10.4g}")
+    print("The config was not changed. Adopt settings with --edit-config if they help.")
+    return 0
 
 
 def _cmd_figures(exp, args) -> int:
@@ -1282,6 +1333,25 @@ Utility:
         "--zone-use", action="store_true",
         help="Zone and object use per animal across conditions, with group "
              "statistics, into aggregate/zone_use/.",
+    )
+    grp_agg.add_argument(
+        "--coupling", metavar="SELECTION",
+        help="Leader/follower measures per pair of animals (trail following, "
+             "lagged velocity correlation) for the selected videos.",
+    )
+    grp_agg.add_argument(
+        "--pyspi", metavar="CONFIG", default=None,
+        help="With --coupling, also every pairwise statistic in this pyspi "
+             "set (fast, sonnet, fabfour, full). Needs: pip install pyspi.",
+    )
+    grp_agg.add_argument(
+        "--tune-linking", metavar="SELECTION",
+        help="Search the Step 5 linking settings with Optuna for the selected "
+             "videos and report the best; the config is not changed.",
+    )
+    grp_agg.add_argument(
+        "--trials", type=int, default=None,
+        help="With --tune-linking, the number of trials (default: tuning.trials).",
     )
     grp_agg.add_argument(
         "--aggregate-assay", metavar="ASSAY_NAME",

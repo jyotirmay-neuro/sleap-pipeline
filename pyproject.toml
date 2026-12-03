@@ -81,7 +81,7 @@ fast = ["cython", "numpy"]
 # installed frontends at startup in a non-deterministic order.
 sleap = ["sleap-nn", "sleap-io", "torch", "torchvision"]
 # DIPLOMAT's interactive correction UI (`diplomat interact` / `tweak`), used by
-# Step 7. wxPython often has no usable wheel on Linux; prefer conda-forge:
+# Step 6. wxPython often has no usable wheel on Linux; prefer conda-forge:
 #   conda install -c conda-forge wxpython
 diplomat-ui = ["wxpython"]
 # Qt binding for Step 1's napari ROI GUI. Separate from the core deps because
@@ -95,6 +95,10 @@ analysis = [
     "movement>=0.5",
     "statsmodels>=0.14",
 ]
+# --tune-linking: joint search over the Step 5 linking settings
+tuning = ["optuna>=3.0"]
+# --coupling --pyspi: the pyspi library of pairwise statistics (3.0: Python >= 3.11)
+coupling = ["pyspi"]
 
 [project.scripts]
 sleap-pipeline = "sleap_pipeline.cli:main"

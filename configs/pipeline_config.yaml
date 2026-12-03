@@ -538,3 +538,36 @@ cross_session:
   interaction_diameters: [1.0, 2.0, 3.0]  # circle widths, x object diameter (sensitivity)
   reported_diameter:     2.0              # the width quoted in the tables
   neutral_zone_names:    [neutral]        # zones reported apart, not as targets
+
+# ─────────────────────────────────────────────────────────────────────────────
+# --coupling: who follows whom, per pair of animals (coupling.py)
+#   trail_share     frames the follower spends on the leader's earlier path
+#                   while not beside the leader
+#   velocity_xcorr  peak lagged correlation of the two velocity vectors
+#   pyspi_config    optional (pip install pyspi): every pairwise statistic in
+#                   that pyspi set (fast, sonnet, fabfour, full) on speed series
+# ─────────────────────────────────────────────────────────────────────────────
+coupling:
+  max_lag_s:       5.0     # longest lead/follow delay considered, seconds
+  trail_radius_px: 20.0    # "on the leader's path": within this many px
+  min_frames:      50      # pairs with fewer usable frames are skipped
+  pyspi_config:    ""      # "" = built-in measures only
+
+# ─────────────────────────────────────────────────────────────────────────────
+# --tune-linking: Optuna search over the Step 5 linking settings (tuning.py,
+# pip install optuna). Scores each trial by the manual work it would leave:
+#   packed_joins + jump*jumps_over_2_bodies + duplicate_sec*s + lost_sec*s
+# (packed_joins: chains joined into one track by guess, each one to check)
+# Trial 0 is always the current config. Results go to data/tuning_linking.csv;
+# the config is never changed for you.
+# ─────────────────────────────────────────────────────────────────────────────
+tuning:
+  trials:     50
+  seed:       0
+  max_frames: null         # score only the first N shortened frames (speed)
+  weights: {jump: 5.0, duplicate_sec: 1.0, lost_sec: 0.5}
+  space:
+    max_stitch_gap:     [10, 600]
+    stitch_dist_thresh: [20.0, 300.0]
+    heading_weight:     [0.0, 1.0]
+    no_link_cost:       [20.0, 400.0]

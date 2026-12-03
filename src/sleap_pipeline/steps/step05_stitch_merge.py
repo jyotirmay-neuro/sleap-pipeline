@@ -38,18 +38,13 @@ from sleap_pipeline.stitcher import ChunkMerger, GlobalStitcher, interpolate_gap
 
 # ── Phase A: Stitch ──────────────────────────────────────────────────────────
 
-def _stitch(output_dir: Path, cfg: dict
-            ) -> Tuple[np.ndarray, List[str], Optional[object], dict, dict, dict]:
-    """Stitch all prediction chunks into a single shortened-video track array.
+def load_merged(output_dir: Path, cfg: dict
+                ) -> Tuple[np.ndarray, List[str], Optional[object], dict]:
+    """Every prediction chunk, merged into one shortened-video array, unlinked.
 
-    Returns
-    -------
-    tracks : ndarray (n_short_frames, n_tracks, n_nodes, 2)
-    node_names : list[str]
-    skeleton : sleap_io.Skeleton or None
-    merge_stats : dict
-    stitch_stats : dict
-    interp_stats : dict
+    Returns ``(merged, node_names, skeleton, merge_stats)``. Linking
+    (:class:`GlobalStitcher`) runs on this; the tuner reuses it to try
+    settings without re-reading the chunks.
     """
     pred_dir = output_dir / "sleap_predictions"
     slp_files = sorted(pred_dir.glob("*.predictions.slp"),
@@ -82,6 +77,23 @@ def _stitch(output_dir: Path, cfg: dict
     merger = ChunkMerger(cfg, node_names_hint=canonical_nodes)
     merged, node_names, merge_stats = merger.merge_from_arrays(chunk_arrays)
     logging.info(f"  Merged: {merged.shape}")
+    return merged, node_names, skeleton, merge_stats
+
+
+def _stitch(output_dir: Path, cfg: dict
+            ) -> Tuple[np.ndarray, List[str], Optional[object], dict, dict, dict]:
+    """Stitch all prediction chunks into a single shortened-video track array.
+
+    Returns
+    -------
+    tracks : ndarray (n_short_frames, n_tracks, n_nodes, 2)
+    node_names : list[str]
+    skeleton : sleap_io.Skeleton or None
+    merge_stats : dict
+    stitch_stats : dict
+    interp_stats : dict
+    """
+    merged, node_names, skeleton, merge_stats = load_merged(output_dir, cfg)
 
     stitcher = GlobalStitcher(node_names, cfg)
     stitched, stitch_stats = stitcher.stitch(merged)
@@ -103,7 +115,7 @@ def _write_track_quality(tracks: np.ndarray, node_names: List[str], cfg: dict,
         expected, source = expected_distances(node_names, cfg, tracks)
         anchor = resolve_anchor(node_names, cfg)
         pos, support = body_positions(tracks, node_names, cfg, anchor, expected)
-        fps = _session_fps(output_dir, cfg)
+        fps = session_fps(output_dir, cfg)
         report = track_quality_report(pos, support, expected, fps, track_names)
         path = output_dir / "data" / "track_quality.csv"
         report.to_csv(path, index=False)
@@ -112,7 +124,7 @@ def _write_track_quality(tracks: np.ndarray, node_names: List[str], cfg: dict,
         logging.warning(f"Track quality report skipped: {exc}")
 
 
-def _session_fps(output_dir: Path, cfg: dict) -> float:
+def session_fps(output_dir: Path, cfg: dict) -> float:
     acfg = output_dir / "analysis_config.json"
     if acfg.exists():
         try:

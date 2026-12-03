@@ -245,6 +245,47 @@ class ExperimentAnalyzer:
         logger.info(f"Zone use: {len(sessions)} video(s), {len(measures)} rows -> {out}")
         return written
 
+    def run_coupling(self, selection: str = "all", pyspi_config: str | None = None,
+                     output_dir: Path | None = None) -> dict:
+        """Leader/follower measures per pair of animals, per video.
+
+        Writes ``data/coupling_pairs.csv`` in each video (and
+        ``data/coupling_pyspi.csv`` when a pyspi config is given and pyspi is
+        installed), plus ``aggregate/coupling/coupling_pairs.csv`` with every
+        video's rows and its condition. See :mod:`sleap_pipeline.coupling`.
+        """
+        from sleap_pipeline import coupling as cp
+
+        out = Path(output_dir) if output_dir else self.agg_dir / "coupling"
+        out.mkdir(parents=True, exist_ok=True)
+        tables, written = [], {}
+        for entry in self.exp.resolve_selection(selection):
+            session, cfg = self._zone_use_session(entry)
+            if session is None:
+                continue
+            opts = {**cp.DEFAULTS, **(cfg.get("coupling", {}) or {})}
+            config = pyspi_config if pyspi_config is not None else opts.get("pyspi_config")
+            result = cp.session_coupling(session["positions"], session["fps"],
+                                         session["track_names"], session["tracked"],
+                                         opts, use_pyspi=bool(config),
+                                         pyspi_config=config or "fast")
+            data_dir = self.exp.get_video_dir(entry["id"]) / "data"
+            for name, df in result.items():
+                path = data_dir / f"coupling_{name}.csv"
+                df.to_csv(path, index=False)
+                written[f"{entry['id']}:{name}"] = path
+            tables.append(result["pairs"].assign(video=entry["id"],
+                                                 condition=entry.get("condition", "")))
+        if not tables:
+            raise FileNotFoundError(
+                "No selected video has full_length_tracks.slp and analysis_config.json "
+                "yet. Run the pipeline through Step 7 first.")
+        combined = pd.concat(tables, ignore_index=True)
+        path = out / "coupling_pairs.csv"
+        combined.to_csv(path, index=False)
+        written["all"] = path
+        return written
+
     def run_comparisons(
         self,
         pairs: list[tuple[str, str]] | None = None,

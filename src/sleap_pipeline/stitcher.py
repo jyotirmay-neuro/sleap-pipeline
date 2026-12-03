@@ -228,19 +228,20 @@ class GlobalStitcher:
             out[s:e + 1, slot] = tracks[s:e + 1, src]
         return out, stats
 
-    def stitch_plan(self, tracks: np.ndarray, positions: np.ndarray = None
-                    ) -> np.ndarray:
+    def stitch_plan(self, tracks: np.ndarray, positions: np.ndarray = None,
+                    return_stats: bool = False):
         """Where each output slot's data comes from, per frame.
 
         An ``(n_frames, max_animals)`` array of source track ids, -1 where the
         slot is empty: the same assignment :meth:`stitch` applies, as
-        provenance rather than copied data.
+        provenance rather than copied data. With ``return_stats``, also the
+        linking statistics :meth:`stitch` returns.
         """
-        pieces, _ = self._assign(tracks, positions)
+        pieces, stats = self._assign(tracks, positions)
         plan = np.full((tracks.shape[0], self._max_animals), -1, dtype=np.int64)
         for slot, src, s, e in pieces:
             plan[s:e + 1, slot] = src
-        return plan
+        return (plan, stats) if return_stats else plan
 
     # ── internals ──
 
@@ -342,8 +343,11 @@ class GlobalStitcher:
         """The linking itself: (slot, source track, start, end) pieces + stats."""
         pos = positions if positions is not None else self._positions(tracks)
         frags = self._fragments(pos)
+        # n_packed_joins: chains placed after another chain in the same slot.
+        # Those joins were made by continuation cost, not a confident link,
+        # so each is one place a person may have to check the identity.
         stats = {"n_fragments_in": len(frags), "n_links_made": 0,
-                 "n_fragments_dropped": 0}
+                 "n_fragments_dropped": 0, "n_chains": 0, "n_packed_joins": 0}
         if not frags:
             logging.warning("No valid fragments found.")
             return [], stats
@@ -355,6 +359,7 @@ class GlobalStitcher:
                  if r < n and c < n and aug[r, c] < _INF / 2}
         stats["n_links_made"] = len(links)
         chains = self._chains(frags, links)
+        stats["n_chains"] = len(chains)
 
         ordered = sorted(
             chains, key=lambda ch: -sum(frags[k]["end"] - frags[k]["start"] + 1 for k in ch))
@@ -385,6 +390,8 @@ class GlobalStitcher:
                 s, e = frags[k]["start"], frags[k]["end"]
                 pieces.append((best_slot, frags[k]["track"], s, e))
                 occupied[best_slot, s:e + 1] = True
+            if slot_chains[best_slot]:
+                stats["n_packed_joins"] += 1
             slot_chains[best_slot].append((start, end, start_xy, end_xy))
 
         logging.info(f"  Fragments: {n}, links: {len(links)}, chains: {len(chains)}, "

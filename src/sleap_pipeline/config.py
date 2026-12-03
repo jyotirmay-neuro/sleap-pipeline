@@ -126,6 +126,27 @@ DEFAULTS: dict = {
         "reported_diameter": 2.0,        # the one quoted in tables
         "neutral_zone_names": ["neutral"],  # zones reported apart, not as targets
     },
+    # --coupling: who follows whom (coupling.py). pyspi is optional.
+    "coupling": {
+        "max_lag_s": 5.0,                # longest lead/follow delay considered
+        "trail_radius_px": 20.0,         # "on the leader's path": within this
+        "min_frames": 50,                # pairs with fewer usable frames skipped
+        "pyspi_config": "",              # "" = built-in only; "fast", "sonnet", ...
+    },
+    # --tune-linking: Optuna search over the stitching settings (tuning.py).
+    # Reports only; the config is never changed by it.
+    "tuning": {
+        "trials": 50,
+        "seed": 0,
+        "max_frames": None,              # score only the first N shortened frames
+        "weights": {"jump": 5.0, "duplicate_sec": 1.0, "lost_sec": 0.5},
+        "space": {
+            "max_stitch_gap": [10, 600],
+            "stitch_dist_thresh": [20.0, 300.0],
+            "heading_weight": [0.0, 1.0],
+            "no_link_cost": [20.0, 400.0],
+        },
+    },
     "tracking_backend": "diplomat",
     # Step 4, DIPLOMAT backend. Only read when tracking_backend == "diplomat".
     # DIPLOMAT loads SLEAP-NN checkpoints natively, so it reuses
