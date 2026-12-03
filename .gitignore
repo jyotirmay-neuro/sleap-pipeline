@@ -36,6 +36,11 @@ CLAUDE.md
 .claude.json
 .mcp.json
 
+# Codex — the same local dev context for Codex, do not share
+AGENTS.md
+.codex/
+codex-memory/
+
 # Cython built file
 src/sleap_pipeline/argos/_motion_detect_cy.c
 src/sleap_pipeline/argos/_motion_detect_cy.cpython-312-x86_64-linux-gnu.so
