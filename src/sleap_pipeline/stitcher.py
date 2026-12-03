@@ -2,7 +2,7 @@
 
 import logging
 import warnings
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.interpolate import interp1d
@@ -15,7 +15,8 @@ from sleap_pipeline.utils import node_idx
 # ── Chunk ID harmonisation ───────────────────────────────────────────────────
 
 def harmonise_ids(last_frame: np.ndarray, first_frame: np.ndarray,
-                  node_names: list, max_dist: float) -> dict:
+                  node_names: list, max_dist: float,
+                  anchor_idx: Optional[int] = None) -> dict:
     """Match track IDs at a chunk boundary using Hungarian assignment.
 
     Parameters
@@ -25,13 +26,18 @@ def harmonise_ids(last_frame: np.ndarray, first_frame: np.ndarray,
     node_names : list of str
     max_dist : float
         Maximum distance to accept a match.
+    anchor_idx : int, optional
+        Node matched across the boundary (see ``body.resolve_anchor``);
+        "thorax" or the middle node when not given.
 
     Returns
     -------
     dict
         ``{prev_track_id: curr_track_id}`` mapping.
     """
-    ti = node_names.index("thorax") if "thorax" in node_names else 0
+    ti = (anchor_idx if anchor_idx is not None
+          else node_names.index("thorax") if "thorax" in node_names
+          else len(node_names) // 2)
     prev_cent = last_frame[:, ti, :]
     curr_cent = first_frame[:, ti, :]
     pv = ~np.isnan(prev_cent[:, 0])
@@ -97,6 +103,7 @@ class ChunkMerger:
         n_nodes = len(all_nodes)
         merged_arrays: List[np.ndarray] = []
         prev_data = None
+        anchor_idx = None
         merge_stats = {"n_boundaries": 0, "n_links_made": 0, "n_links_failed": 0}
 
         for chunk_info in chunk_arrays:
@@ -123,8 +130,12 @@ class ChunkMerger:
                     warnings.simplefilter("ignore", RuntimeWarning)
                     prev_med = np.nanmedian(prev_data[-window:], axis=0)
                     next_med = np.nanmedian(data[:window], axis=0)
+                if anchor_idx is None:
+                    from sleap_pipeline.body import resolve_anchor
+                    anchor_idx = resolve_anchor(all_nodes, self.cfg)
                 mapping = harmonise_ids(prev_med, next_med,
-                                        all_nodes, self._max_link_dist)
+                                        all_nodes, self._max_link_dist,
+                                        anchor_idx=anchor_idx)
                 merge_stats["n_boundaries"] += 1
                 # mapping is truthy if at least one track pair was linked;
                 # empty mapping covers both all-NaN chunks and true link failures
@@ -156,214 +167,233 @@ class ChunkMerger:
 
 # ── GlobalStitcher ───────────────────────────────────────────────────────────
 
+_INF = 1e9
+
+
 class GlobalStitcher:
-    """Globally optimal fragment linking via Hungarian algorithm."""
+    """Link track fragments into consistent animals, then pack them into slots.
+
+    Ported from the DIPLOMAT workflow scripts, where it replaced an earlier
+    version of this class that treated each input track as one fragment from
+    its first detection to its last. On DIPLOMAT output, whose body slots span
+    the whole video, that meant almost nothing was ever linked, and keeping the
+    largest N chains discarded the rest.
+
+    1. Every animal is placed by the parts that agree (:mod:`sleap_pipeline.body`),
+       so a frame where only the anchor is hidden does not cut a track.
+    2. Fragments are the runs of placed frames, at least two frames long.
+    3. Fragment ends are linked by globally optimal assignment on distance plus
+       a heading penalty, with a cost for leaving an end unlinked (the
+       augmented matrix of Jaqaman et al. 2008).
+    4. Chains are packed into ``max_real_animals`` slots, largest first. A
+       chain goes to a slot whose frames it does not collide with, choosing the
+       slot whose animal was last seen nearest to it; taking the first free
+       slot put a chain the linker could not join onto whichever animal came
+       first, swapping identities.
+    """
 
     def __init__(self, node_names: List[str], cfg: dict) -> None:
-        self.node_names = node_names
+        from sleap_pipeline.body import resolve_anchor
+
+        self.node_names = list(node_names)
+        self.cfg = cfg
         self._max_animals = cfg["tracking"]["max_real_animals"]
         self._max_gap = cfg["stitching"]["max_stitch_gap"]
         self._dist_thresh = cfg["stitching"]["stitch_dist_thresh"]
-        self._head_weight = cfg["stitching"]["heading_weight"]
+        self._head_weight = float(cfg["stitching"]["heading_weight"])
+        if self._head_weight > 1.0:
+            # Configs written before the port gave this in pixels.
+            converted = self._head_weight / max(self._dist_thresh, 1e-6)
+            logging.warning(
+                f"stitching.heading_weight {self._head_weight} reads as the old "
+                f"pixel weight; using {converted:.3f} of stitch_dist_thresh. "
+                f"Set it to a value in 0-1.")
+            self._head_weight = converted
         self._no_link = cfg["stitching"]["no_link_cost"]
+        self._anchor = resolve_anchor(self.node_names, cfg)
 
-    def stitch(self, tracks: np.ndarray) -> Tuple[np.ndarray, dict]:
-        stitch_stats: dict = {"n_fragments_in": 0, "n_links_made": 0, "n_fragments_dropped": 0}
-        F, T, N, D = tracks.shape
-        fragments = self._extract_fragments(tracks)
-        n_frags = len(fragments)
-        stitch_stats["n_fragments_in"] = n_frags
-        if n_frags == 0:
-            logging.warning("No valid fragments found.")
-            return tracks[:, :self._max_animals], stitch_stats
-        if not self._needs_stitching(fragments) and T <= self._max_animals:
-            logging.info("No stitching needed.")
-            return tracks, stitch_stats
-        logging.info(f"Global stitching: {n_frags} fragments -> {self._max_animals} tracks")
-        aug_cost, LARGE = self._build_cost_matrix(fragments)
-        row_ind, col_ind = linear_sum_assignment(aug_cost)
-        links: dict = {}
-        for r, c in zip(row_ind, col_ind):
-            if r < n_frags and c < n_frags and aug_cost[r, c] < LARGE / 2:
-                links[r] = c
-        stitch_stats["n_links_made"] = len(links)
-        stitch_stats["n_fragments_dropped"] = max(0, n_frags - len(links))
-        logging.info(f"  {len(links)} linkable pairs found.")
-        merged = self._follow_chains(fragments, links, tracks)
-        merged.sort(key=lambda f: f["count"], reverse=True)
-        top = merged[:self._max_animals]
-        final = np.full((F, self._max_animals, N, D), np.nan, dtype=tracks.dtype)
-        for new_id, frag in enumerate(top):
-            final[:, new_id] = frag["data"]
-        return final, stitch_stats
+    # ── public ──
 
-    def _needs_stitching(self, fragments) -> bool:
-        for fa in fragments:
-            for fb in fragments:
-                if fa is not fb and 0 < (fb["start"] - fa["end"]) <= self._max_gap:
-                    return True
-        return False
+    def stitch(self, tracks: np.ndarray, positions: np.ndarray = None
+               ) -> Tuple[np.ndarray, dict]:
+        """Linked tracks ``(F, max_animals, N, 2)`` and linking statistics.
 
-    def _extract_fragments(self, tracks):
-        F, T, N, D = tracks.shape
-        ti = node_idx(self.node_names, "thorax")
-        fragments = []
-        window = 5
-        for i in range(T):
-            any_valid = np.any(~np.isnan(tracks[:, i, :, 0]), axis=1)
-            if not np.any(any_valid):
-                continue
-            valid_idx = np.where(any_valid)[0]
-            sf, ef = int(valid_idx[0]), int(valid_idx[-1])
-            sr = np.arange(sf, min(sf + window, F))
-            er = np.arange(max(ef - window + 1, 0), ef + 1)
-            sp = np.nanmedian(tracks[sr, i, ti, :], axis=0)
-            ep = np.nanmedian(tracks[er, i, ti, :], axis=0)
-            fragments.append({
-                "orig_id": i, "data": tracks[:, i].copy(),
-                "mask": any_valid.copy(),
-                "start": sf, "end": ef,
-                "start_pos": sp, "end_pos": ep,
-                "start_heading": self._mean_heading(tracks, i, sr),
-                "end_heading": self._mean_heading(tracks, i, er),
-                "count": len(valid_idx),
-            })
-        return fragments
-
-    def _build_cost_matrix(self, fragments):
-        n = len(fragments)
-        LARGE = 1e9
-        link = np.full((n, n), LARGE)
-        for i, fa in enumerate(fragments):
-            for j, fb in enumerate(fragments):
-                if i == j or fb["start"] <= fa["end"]:
-                    continue
-                gap = fb["start"] - fa["end"]
-                if gap > self._max_gap:
-                    continue
-                ep, sp = fa["end_pos"], fb["start_pos"]
-                if np.any(np.isnan(ep)) or np.any(np.isnan(sp)):
-                    continue
-                dist = float(np.linalg.norm(ep - sp))
-                if dist > self._dist_thresh:
-                    continue
-                h1, h2 = fa["end_heading"], fb["start_heading"]
-                if np.any(np.isnan(h1)) or np.any(np.isnan(h2)):
-                    hp = 0.0
-                else:
-                    hp = (1.0 - float(np.dot(h1, h2))) / 2.0
-                link[i, j] = dist + self._head_weight * hp
-        death = np.full((n, n), LARGE)
-        np.fill_diagonal(death, self._no_link)
-        birth = np.full((n, n), LARGE)
-        np.fill_diagonal(birth, self._no_link)
-        br = np.where(link < LARGE, 0.0, LARGE).T
-        return np.block([[link, death], [birth, br]]), LARGE
-
-    def _chain_indices(self, fragments, links):
-        """Fragment chains, plus the fragments no chain reached.
-
-        Shared by :meth:`_follow_chains`, which merges their data, and
-        :meth:`stitch_plan`, which records where each frame came from instead.
-        Both must walk the links identically or the plan would describe an
-        assignment the stitcher did not make.
+        ``positions`` are per-frame body positions ``(F, T, 2)``; computed from
+        the tracks when not given.
         """
-        targets = set(links.values())
-        roots = [i for i in range(len(fragments)) if i not in targets]
-        chains, visited = [], set()
-        for root in roots:
-            chain, cur = [], root
-            while cur is not None and cur not in visited:
-                chain.append(cur)
-                visited.add(cur)
-                cur = links.get(cur)
-            if chain:
-                chains.append(chain)
-        orphans = [i for i in range(len(fragments)) if i not in visited]
-        return chains, orphans
+        pieces, stats = self._assign(tracks, positions)
+        out = np.full((tracks.shape[0], self._max_animals) + tracks.shape[2:],
+                      np.nan, dtype=tracks.dtype)
+        for slot, src, s, e in pieces:
+            out[s:e + 1, slot] = tracks[s:e + 1, src]
+        return out, stats
 
-    def stitch_plan(self, tracks: np.ndarray) -> np.ndarray:
+    def stitch_plan(self, tracks: np.ndarray, positions: np.ndarray = None
+                    ) -> np.ndarray:
         """Where each output slot's data comes from, per frame.
 
-        Returns an ``(n_frames, max_animals)`` array holding the source track
-        id feeding each output slot, or -1 where the slot is empty. This is the
-        same assignment :meth:`stitch` applies, expressed as provenance rather
-        than copied data, so it can be replayed onto DIPLOMAT's state file --
-        letting the correction editor show the identities the analysis actually
-        uses instead of the raw per-chunk ones.
+        An ``(n_frames, max_animals)`` array of source track ids, -1 where the
+        slot is empty: the same assignment :meth:`stitch` applies, as
+        provenance rather than copied data.
         """
-        n_frames = tracks.shape[0]
-        plan = np.full((n_frames, self._max_animals), -1, dtype=np.int64)
-
-        fragments = self._extract_fragments(tracks)
-        if not fragments:
-            return plan
-        if not self._needs_stitching(fragments) and tracks.shape[1] <= self._max_animals:
-            # stitch() returns the input untouched here, so the plan is the
-            # identity assignment.
-            for i in range(min(tracks.shape[1], self._max_animals)):
-                plan[:, i] = i
-            return plan
-
-        aug_cost, LARGE = self._build_cost_matrix(fragments)
-        row_ind, col_ind = linear_sum_assignment(aug_cost)
-        links = {
-            r: c for r, c in zip(row_ind, col_ind)
-            if r < len(fragments) and c < len(fragments)
-            and aug_cost[r, c] < LARGE / 2
-        }
-        chains, orphans = self._chain_indices(fragments, links)
-        groups = chains + [[i] for i in orphans]
-
-        # Ordered by frames held, largest first, exactly as stitch() does.
-        def held(group):
-            mask = np.zeros(n_frames, dtype=bool)
-            for idx in group:
-                mask |= fragments[idx]["mask"]
-            return int(mask.sum())
-
-        groups.sort(key=held, reverse=True)
-
-        for slot, group in enumerate(groups[:self._max_animals]):
-            for idx in group:
-                frag = fragments[idx]
-                # Later fragments in a chain overwrite earlier ones, matching
-                # the assignment order in _follow_chains.
-                plan[frag["mask"], slot] = frag["orig_id"]
+        pieces, _ = self._assign(tracks, positions)
+        plan = np.full((tracks.shape[0], self._max_animals), -1, dtype=np.int64)
+        for slot, src, s, e in pieces:
+            plan[s:e + 1, slot] = src
         return plan
 
-    def _follow_chains(self, fragments, links, tracks):
-        chains, orphans = self._chain_indices(fragments, links)
-        merged = []
-        for chain in chains:
-            base = {
-                "orig_id": fragments[chain[0]]["orig_id"],
-                "data": fragments[chain[0]]["data"].copy(),
-                "mask": fragments[chain[0]]["mask"].copy(),
-            }
-            for idx in chain[1:]:
-                frag = fragments[idx]
-                base["data"][frag["mask"]] = frag["data"][frag["mask"]]
-                base["mask"] |= frag["mask"]
-            base["count"] = int(np.sum(base["mask"]))
-            merged.append(base)
-        for i in orphans:
-            frag = fragments[i].copy()
-            frag["count"] = int(np.sum(frag.get("mask", np.zeros(1, bool))))
-            merged.append(frag)
-        return merged
+    # ── internals ──
 
-    def _mean_heading(self, tracks, track_id, frame_indices):
-        hi = node_idx(self.node_names, "head")
-        ti = node_idx(self.node_names, "thorax")
-        heads = tracks[frame_indices, track_id, hi]
-        thoraxs = tracks[frame_indices, track_id, ti]
-        vecs = heads - thoraxs
-        mean_v = np.nanmean(vecs, axis=0)
-        if np.any(np.isnan(mean_v)):
-            return np.array([np.nan, np.nan])
-        norm = np.linalg.norm(mean_v)
-        return mean_v / norm if norm > 0 else np.array([np.nan, np.nan])
+    def _positions(self, tracks):
+        from sleap_pipeline.body import body_positions
+        try:
+            pos, _ = body_positions(tracks, self.node_names, self.cfg, self._anchor)
+            return pos
+        except ValueError as exc:
+            # No geometry to judge agreement by (e.g. a lone part): fall back to
+            # the anchor alone, as the stitcher always used to.
+            logging.warning(f"Body placement unavailable ({exc}); linking on the anchor")
+            return tracks[:, :, self._anchor, :].astype(np.float32)
+
+    @staticmethod
+    def _fragments(pos):
+        frags = []
+        for t in range(pos.shape[1]):
+            valid = ~np.isnan(pos[:, t, 0])
+            if not valid.any():
+                continue
+            runs = np.diff(np.concatenate([[0], valid.astype(int), [0]]))
+            for s, e in zip(np.flatnonzero(runs == 1), np.flatnonzero(runs == -1)):
+                if e - s >= 2:
+                    frags.append({"track": t, "start": int(s), "end": int(e - 1)})
+        return frags
+
+    @staticmethod
+    def _heading(pos, frag, end):
+        t = frag["track"]
+        if end:
+            f1, f2 = max(frag["start"], frag["end"] - 5), frag["end"]
+        else:
+            f1, f2 = frag["start"], min(frag["end"], frag["start"] + 5)
+        window = pos[f1:f2 + 1, t, :]
+        pts = window[~np.isnan(window[:, 0])]
+        if len(pts) < 2:
+            return np.zeros(2)
+        d = pts[-1] - pts[0]
+        n = np.linalg.norm(d)
+        return d / n if n > 1e-6 else np.zeros(2)
+
+    def _cost_matrix(self, pos, frags):
+        n = len(frags)
+        cost = np.full((n, n), _INF)
+        for i, fi in enumerate(frags):
+            end_xy = pos[fi["end"], fi["track"]]
+            end_head = self._heading(pos, fi, end=True)
+            for j, fj in enumerate(frags):
+                if i == j:
+                    continue
+                gap = fj["start"] - fi["end"]
+                if gap < 1 or gap > self._max_gap:
+                    continue
+                start_xy = pos[fj["start"], fj["track"]]
+                dist = float(np.linalg.norm(end_xy - start_xy))
+                if not np.isfinite(dist) or dist > self._dist_thresh:
+                    continue
+                cos_sim = float(np.dot(end_head, self._heading(pos, fj, end=False)))
+                # Dimensionless weight, scaled to distance by the threshold.
+                cost[i, j] = dist + self._head_weight * (1 - cos_sim) / 2 * self._dist_thresh
+        aug = np.full((2 * n, 2 * n), _INF)
+        aug[:n, :n] = cost
+        idx = np.arange(n)
+        aug[idx, n + idx] = self._no_link
+        aug[n + idx, idx] = self._no_link
+        aug[n:, n:] = np.where(cost < _INF, 0.0, _INF).T
+        return aug
+
+    @staticmethod
+    def _chains(frags, links):
+        chains, assigned = [], set()
+        for i in range(len(frags)):
+            if i in assigned:
+                continue
+            chain, cur = [i], i
+            assigned.add(i)
+            while cur in links and links[cur] not in assigned:
+                cur = links[cur]
+                chain.append(cur)
+                assigned.add(cur)
+            chains.append(chain)
+        return chains
+
+    @staticmethod
+    def _continuation_cost(held, start, end, start_xy, end_xy, empty_cost):
+        """How far a chain would jump to continue the animal already in a slot."""
+        jumps = []
+        before = [h for h in held if h[1] < start]
+        after = [h for h in held if h[0] > end]
+        if before:
+            jumps.append(np.linalg.norm(max(before, key=lambda h: h[1])[3] - start_xy))
+        if after:
+            jumps.append(np.linalg.norm(min(after, key=lambda h: h[0])[2] - end_xy))
+        jumps = [j for j in jumps if np.isfinite(j)]
+        return float(np.mean(jumps)) if jumps else float(empty_cost)
+
+    def _assign(self, tracks, positions):
+        """The linking itself: (slot, source track, start, end) pieces + stats."""
+        pos = positions if positions is not None else self._positions(tracks)
+        frags = self._fragments(pos)
+        stats = {"n_fragments_in": len(frags), "n_links_made": 0,
+                 "n_fragments_dropped": 0}
+        if not frags:
+            logging.warning("No valid fragments found.")
+            return [], stats
+
+        aug = self._cost_matrix(pos, frags)
+        n = len(frags)
+        rows, cols = linear_sum_assignment(aug)
+        links = {int(r): int(c) for r, c in zip(rows, cols)
+                 if r < n and c < n and aug[r, c] < _INF / 2}
+        stats["n_links_made"] = len(links)
+        chains = self._chains(frags, links)
+
+        ordered = sorted(
+            chains, key=lambda ch: -sum(frags[k]["end"] - frags[k]["start"] + 1 for k in ch))
+        occupied = np.zeros((self._max_animals, pos.shape[0]), dtype=bool)
+        slot_chains = [[] for _ in range(self._max_animals)]
+        pieces, dropped_frames = [], 0
+        for chain in ordered:
+            spans = [(frags[k]["start"], frags[k]["end"]) for k in chain]
+            first = min(chain, key=lambda k: frags[k]["start"])
+            last = max(chain, key=lambda k: frags[k]["end"])
+            start, end = frags[first]["start"], frags[last]["end"]
+            start_xy = pos[start, frags[first]["track"]]
+            end_xy = pos[end, frags[last]["track"]]
+
+            best_slot, best_cost = None, np.inf
+            for slot in range(self._max_animals):
+                if any(occupied[slot, s:e + 1].any() for s, e in spans):
+                    continue
+                c = self._continuation_cost(slot_chains[slot], start, end,
+                                            start_xy, end_xy, self._no_link)
+                if c < best_cost:
+                    best_slot, best_cost = slot, c
+            if best_slot is None:
+                stats["n_fragments_dropped"] += len(chain)
+                dropped_frames += sum(e - s + 1 for s, e in spans)
+                continue
+            for k in chain:
+                s, e = frags[k]["start"], frags[k]["end"]
+                pieces.append((best_slot, frags[k]["track"], s, e))
+                occupied[best_slot, s:e + 1] = True
+            slot_chains[best_slot].append((start, end, start_xy, end_xy))
+
+        logging.info(f"  Fragments: {n}, links: {len(links)}, chains: {len(chains)}, "
+                     f"packed into {self._max_animals} tracks")
+        if dropped_frames:
+            logging.warning(f"  {stats['n_fragments_dropped']} fragment(s) covering "
+                            f"{dropped_frames} track-frames overlapped every slot "
+                            f"and were dropped")
+        return pieces, stats
 
 
 # ── Interpolation ────────────────────────────────────────────────────────────

@@ -250,7 +250,7 @@ CONFIG_METADATA: Dict[str, dict] = {
         "type": "float", "range": ">0",
     },
     "stitching.heading_weight": {
-        "description": "Weight of heading consistency vs spatial distance",
+        "description": "Heading penalty, as a fraction of stitch_dist_thresh (0-1)",
         "type": "float", "range": ">=0",
     },
     "stitching.no_link_cost": {

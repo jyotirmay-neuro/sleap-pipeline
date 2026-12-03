@@ -17,9 +17,21 @@
 # ── General ───────────────────────────────────────────────────────────────────
 tracking:
   max_real_animals:   6        # Number of animals to keep after stitching.
-  node_head:          "head"   # Skeleton node name used as the head anchor.
-  node_thorax:        "thorax" # Skeleton node name used as the body-position anchor.
+  node_head:          "head"   # Legacy: front node, used only when no body_chain is set.
+  node_thorax:        "thorax" # Legacy anchor, tried after anchor_node and the model's anchor_part.
   fps_fallback:       30.0     # FPS used when it cannot be read from the video file.
+
+  # Body placement. Each animal is placed by the largest group of parts that all
+  # sit at their labelled distances from each other, so one hidden or swapped
+  # part does not move or cut a track. Positions are reported at the anchor.
+  anchor_node:        null     # Part positions are reported at. null = the models'
+                               #   anchor_part, then node_thorax, then the chain middle.
+  body_chain:         null     # Parts along the body axis, FRONT FIRST (e.g. [head,
+                               #   thorax, abdomen]). null = all nodes in skeleton order.
+                               #   Heading points from the back of the chain to the front.
+  part_distances:     null     # Labelled pixel distances, [[a, b, px], ...] between
+                               #   neighbours on the chain. null = DIPLOMAT CreateSkeleton
+                               #   part_weights if set, else measured from the tracks.
 
 pipeline:
   max_cpu_workers:             null    # null = auto (cpu_count // 2).
@@ -353,15 +365,18 @@ diplomat:
           # 2.18). 0.01 is the only interior value tested so far.
           include_skeleton: true
           skeleton_weight:  0.01
-# ── Step 6: Stitch + Merge ────────────────────────────────────────────────────
+# ── Step 5: Stitch + Merge ────────────────────────────────────────────────────
 chunk_matching:
   max_link_dist:      80.0     # Max px distance to match the same animal across chunks.
 
 stitching:
   max_stitch_gap:     150      # Max frame gap between fragments to attempt linking.
   stitch_dist_thresh: 100.0    # Max px distance between fragment end and start.
-  heading_weight:     50.0     # Weight of heading consistency vs spatial distance.
-  no_link_cost:       200.0    # Penalty cost for leaving a fragment end unlinked.
+  heading_weight:     0.3      # Dimensionless: a reversal of heading costs this
+                               #   fraction of stitch_dist_thresh. Values > 1 are read
+                               #   as the old pixel weight and converted (with a warning).
+  no_link_cost:       200.0    # Cost of leaving a fragment end unlinked; also the
+                               #   cost of opening a new animal when packing into slots.
 
 
 # ── Step 7: Reconstruct ───────────────────────────────────────────────────────

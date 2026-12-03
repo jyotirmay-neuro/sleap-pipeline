@@ -24,6 +24,10 @@ DEFAULTS: dict = {
         "node_head": "head",
         "node_thorax": "thorax",
         "fps_fallback": 30.0,
+        # Body placement (sleap_pipeline.body). null = resolved automatically.
+        "anchor_node": None,
+        "body_chain": None,
+        "part_distances": None,
     },
     "pipeline": {
         "max_cpu_workers": None,
@@ -209,7 +213,7 @@ DEFAULTS: dict = {
     "stitching": {
         "max_stitch_gap": 150,
         "stitch_dist_thresh": 100.0,
-        "heading_weight": 50.0,
+        "heading_weight": 0.3,   # dimensionless (x stitch_dist_thresh)
         "no_link_cost": 150.0,
     },
     # Step 7: Reconstruct
