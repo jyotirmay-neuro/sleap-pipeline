@@ -12,7 +12,7 @@ from shapely.prepared import prep
 
 from sleap_pipeline.coord_transform import CoordTransform
 from sleap_pipeline.stitcher import bout_stats, count_transitions, discrete_frechet
-from sleap_pipeline.utils import node_idx
+
 
 
 # ── Signal helpers ────────────────────────────────────────────────────────────
@@ -108,12 +108,52 @@ class MetricsCalculator:
                 "centroid": np.array(poly.centroid.coords[0]),
             }
 
-    def compute(self, tracks: np.ndarray, movement_ds=None):
+    def _pose(self, tracks: np.ndarray):
+        """Per frame and animal: position and unit heading, from the body.
+
+        Positions come from the parts that agree with the body's geometry
+        (:mod:`sleap_pipeline.body`), reported at the resolved anchor, so one
+        misplaced part does not move the animal. Without geometry to judge by,
+        the anchor alone is used and the heading points from it to the front
+        of the body chain.
+        """
+        from sleap_pipeline.body import body_chain, body_pose, resolve_anchor
+        anchor = resolve_anchor(self.node_names, self.pcfg)
+        front = body_chain(self.node_names, self.pcfg)[0]
+        pos = heading = None
+        try:
+            pos, heading, _ = body_pose(tracks, self.node_names, self.pcfg, anchor)
+            pos, heading = pos.astype(np.float64), heading.astype(np.float64)
+        except ValueError as exc:
+            logging.warning(f"Body placement unavailable ({exc}); using the anchor alone")
+            pos = tracks[:, :, anchor, :].astype(np.float64)
+        # A fitted heading needs three agreeing parts; elsewhere (and on a
+        # two-part skeleton, always) fall back to anchor -> front of the chain.
+        vec = tracks[:, :, front, :] - tracks[:, :, anchor, :]
+        norm = np.linalg.norm(vec, axis=-1, keepdims=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            simple = np.where(norm > 0, vec / norm, np.nan)
+        if front == anchor:
+            simple[:] = np.nan
+        if heading is None:
+            heading = simple
+        else:
+            gap = np.isnan(heading[..., 0])
+            heading[gap] = simple[gap]
+        return pos, heading
+
+    def compute(self, tracks: np.ndarray, movement_ds=None,
+                position_source: Optional[np.ndarray] = None):
         """Compute all behavioural metrics.
 
         Parameters
         ----------
         tracks : ndarray, shape (F, T, N, 2)
+        position_source : ndarray (F, T), optional
+            Codes from :mod:`sleap_pipeline.expansion`. When given, speed,
+            turning and freezing are only measured where the animal was
+            TRACKED: a held position reads as standing still and an
+            interpolated one as smooth motion, neither of which was seen.
         movement_ds : xr.Dataset or None
             Optional movement library Dataset for filtered kinematics.
             When provided, velocity values in the perframe DataFrame are
@@ -128,8 +168,14 @@ class MetricsCalculator:
                 f"Accustomisation period: {accu_sec}s = {accu_frames} frames "
                 f"excluded from metrics.")
 
-        tracks_trim = tracks[accu_frames:] if accu_frames < n_frames else tracks
-        starting_zones = self._starting_zones(tracks, accu_frames)
+        start = accu_frames if accu_frames < n_frames else 0
+        pos_all, heading_all = self._pose(tracks)
+        starting_zones = self._starting_zones(pos_all, accu_frames)
+        pos, heading = pos_all[start:], heading_all[start:]
+        source = (np.asarray(position_source)[start:start + len(pos)]
+                  if position_source is not None
+                  and np.asarray(position_source).shape[:2] == tracks.shape[:2]
+                  else None)
 
         # Extract movement kinematics if available
         _movement_kinematics: dict = {}
@@ -140,9 +186,9 @@ class MetricsCalculator:
             except Exception as exc:
                 logging.debug(f"movement kinematics extraction skipped: {exc}")
 
-        perframe = self._perframe(tracks_trim, frame_offset=accu_frames,
+        perframe = self._perframe(pos, heading, source, frame_offset=start,
                                   movement_kinematics=_movement_kinematics)
-        interanimal = self._interanimal(tracks_trim, perframe)
+        interanimal = self._interanimal(pos, perframe)
         rolling = self._rolling(perframe)
         cumulative = self._cumulative(perframe)
         summary = self._summary(perframe, cumulative, interanimal,
@@ -150,15 +196,14 @@ class MetricsCalculator:
         zone_trans = self._zone_transitions(perframe)
         return perframe, rolling, cumulative, summary, interanimal, zone_trans
 
-    def _starting_zones(self, tracks: np.ndarray,
+    def _starting_zones(self, pos: np.ndarray,
                         accu_frames: int) -> dict:
-        ti = node_idx(self.node_names, "thorax", 1)
         result = {}
-        n_frames, n_tracks, _, _ = tracks.shape
+        n_frames, n_tracks = pos.shape[:2]
         for t in range(n_tracks):
             zone = "None"
             for f in range(accu_frames, n_frames):
-                th = tracks[f, t, ti]
+                th = pos[f, t]
                 if np.isnan(th).any():
                     continue
                 pt = Point(float(th[0]), float(th[1]))
@@ -217,20 +262,27 @@ class MetricsCalculator:
             zone[hit] = name
         return zone
 
-    def _perframe(self, tracks: np.ndarray,
+    def _perframe(self, pos: np.ndarray, heading: Optional[np.ndarray] = None,
+                  source: Optional[np.ndarray] = None,
                   frame_offset: int = 0,
                   movement_kinematics: dict = None) -> pd.DataFrame:
-        hi = node_idx(self.node_names, "head", 0)
-        ti = node_idx(self.node_names, "thorax", 1)
+        """Per-frame table from body positions ``(F, T, 2)`` and unit headings.
+
+        Full tracks ``(F, T, N, 2)`` are accepted too and placed first.
+        """
+        from sleap_pipeline.expansion import TRACKED
+        if pos.ndim == 4:
+            pos, heading = self._pose(pos)
         ori = self.mcfg.get("orientation_angle", 45.0)
         hdt = self.mcfg.get("heading_dist_thresh", 20.0)
         fvt = self.mcfg.get("freeze_vel_thresh", 1.0)
         vic = self.mcfg.get("interaction_vicinity_px", 50.0)
-        n_frames, n_tracks, _, _ = tracks.shape
+        n_frames, n_tracks = pos.shape[:2]
 
-        thorax = tracks[:, :, ti, :]                       # (F, T, 2)
-        head = tracks[:, :, hi, :]
-        detected = ~np.isnan(thorax).any(axis=2)           # (F, T)
+        thorax = pos                                       # (F, T, 2) body position
+        placed = ~np.isnan(thorax).any(axis=2)             # (F, T)
+        # Motion is only measured where it was seen.
+        detected = placed & (source == TRACKED) if source is not None else placed
 
         speed, abs_turn, signed_turn = self._speed_and_turn(thorax, detected)
 
@@ -274,12 +326,15 @@ class MetricsCalculator:
             "x_px": flat_x,
             "y_px": flat_y,
             "detected": detected.ravel(),
+            "heading_deg": np.degrees(np.arctan2(heading[..., 1], heading[..., 0])).ravel(),
             "velocity_px_s": speed.ravel(),
             "freezing": freezing.ravel(),
             "angular_vel_deg_s": abs_turn.ravel(),
             "turn_rate_deg_s": signed_turn.ravel(),
             "zone": zone,
         }
+        if source is not None:
+            data["position_source"] = source.astype(np.int8).ravel()
 
         valid = ~np.isnan(flat_x)
         for zname, ring in self.zone_boundary_raw.items():
@@ -289,7 +344,7 @@ class MetricsCalculator:
             data[f"in_boundary_{zname}"] = col
 
         if self.objects:
-            body = (head - thorax).reshape(n_rows, 2)
+            body = heading.reshape(n_rows, 2)              # unit heading
             body_norm = np.linalg.norm(body, axis=1)
             min_int_f = max(1, int(round(
                 float(self.mcfg.get("interaction_min_duration_s", 0.5))
@@ -329,23 +384,22 @@ class MetricsCalculator:
 
         return pd.DataFrame(data)
 
-    def _interanimal(self, tracks: np.ndarray,
+    def _interanimal(self, pos: np.ndarray,
                      perframe: pd.DataFrame) -> pd.DataFrame:
-        ti = node_idx(self.node_names, "thorax", 1)
         ds = self.pcfg["trajectory_similarity"]["downsample"]
         win_m = self.pcfg["trajectory_similarity"]["sliding_window_min"]
         kern = self.pcfg["trajectory_similarity"]["trail_spatial_kernel_px"]
         min_ov = self.pcfg["trajectory_similarity"]["trail_min_overlap_frac"]
         win_f = int(win_m * 60 * self.fps)
-        n_frames, n_tracks, _, _ = tracks.shape
+        n_frames, n_tracks = pos.shape[:2]
         records = []
         for f in range(n_frames):
             t_sec = f / self.fps
             positions = {}
             for t in range(n_tracks):
-                pos = tracks[f, t, ti]
-                if not np.isnan(pos).any():
-                    positions[t] = pos
+                xy = pos[f, t]
+                if not np.isnan(xy).any():
+                    positions[t] = xy
             if len(positions) < 2:
                 continue
             track_ids = sorted(positions.keys())
@@ -380,8 +434,8 @@ class MetricsCalculator:
                                step_f_clamped):
                 f_end = min(f_end, n_frames)
                 f_start = max(0, f_end - win_f_clamped)
-                pa = tracks[f_start:f_end:ds, int(a), ti, :]
-                pb = tracks[f_start:f_end:ds, int(b), ti, :]
+                pa = pos[f_start:f_end:ds, int(a), :]
+                pb = pos[f_start:f_end:ds, int(b), :]
                 va = ~np.isnan(pa[:, 0])
                 vb = ~np.isnan(pb[:, 0])
                 pav, pbv = pa[va], pb[vb]
@@ -415,8 +469,8 @@ class MetricsCalculator:
         # Global Frechet
         df["global_frechet"] = np.nan
         for a, b in all_pairs:
-            pa = tracks[::ds, int(a), ti, :]
-            pb = tracks[::ds, int(b), ti, :]
+            pa = pos[::ds, int(a), :]
+            pb = pos[::ds, int(b), :]
             va = ~np.isnan(pa[:, 0])
             vb = ~np.isnan(pb[:, 0])
             pav, pbv = pa[va], pb[vb]

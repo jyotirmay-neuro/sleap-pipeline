@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from sleap_pipeline.coord_transform import CoordTransform
-from sleap_pipeline.utils import FFMPEG_EXE, node_idx, probe_fps
+from sleap_pipeline.utils import FFMPEG_EXE, probe_fps
 
 
 class LabelledVideoRenderer:
@@ -41,7 +41,8 @@ class LabelledVideoRenderer:
         self.trail_amin = int(lc.get("trail_alpha_min", 10))
         self.codec = lc.get("output_codec", "mp4v")
         self.arena_crop = bool(lc.get("arena_crop", True))
-        self._ti = node_idx(node_names, "thorax", 0)
+        from sleap_pipeline.body import resolve_anchor
+        self._ti = resolve_anchor(node_names, pipeline_cfg)
 
     def _bgr(self, t):
         if self.track_cols:

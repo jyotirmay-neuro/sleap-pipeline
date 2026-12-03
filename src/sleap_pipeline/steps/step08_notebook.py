@@ -65,6 +65,7 @@ def run(output_dir: Path, cfg: dict, state=None,
             "Step 6: exp or vid_id not provided — skipping notebook generation.")
         return output_dir / "notebook.ipynb"
 
-    nb_path = build_per_video_notebook(exp, vid_id)
-    logging.info(f"Step 6 complete -> {nb_path}")
+    nb_path = build_per_video_notebook(
+        exp, vid_id, anchor_node=(cfg.get("tracking", {}) or {}).get("anchor_node"))
+    logging.info(f"Step 8 complete -> {nb_path}")
     return nb_path

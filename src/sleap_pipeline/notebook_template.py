@@ -230,7 +230,8 @@ print("Uncomment the line above to save a figure.")
     return cells
 
 
-def _per_video_notebook_cells(exp: Experiment, vid_id: str) -> List[dict]:
+def _per_video_notebook_cells(exp: Experiment, vid_id: str,
+                              anchor_node: Optional[str] = None) -> List[dict]:
     """Return cells for a fresh per-video notebook."""
     entry = exp.get_video(vid_id)
     if entry is None:
@@ -289,6 +290,11 @@ if _HAS_SIO:
     else:
         print("No .slp file found in data/ — run Step 5 first.")
 
+# The part positions are reported at (tracking.anchor_node, else thorax, else
+# the middle of the body).
+from sleap_pipeline.body import resolve_anchor
+ANCHOR = resolve_anchor(node_names, {{"tracking": {{"anchor_node": {anchor_node!r}}}}}) if node_names else 0
+
 # Load metric CSVs
 perframe = read_metrics_csv(DATA_DIR / "metrics_perframe.csv") if (DATA_DIR / "metrics_perframe.csv").exists() else pd.DataFrame()
 rolling = read_metrics_csv(DATA_DIR / "metrics_rolling.csv") if (DATA_DIR / "metrics_rolling.csv").exists() else pd.DataFrame()
@@ -314,7 +320,7 @@ print(f"Per-frame rows: {{len(perframe)}}   Summary rows: {{len(summary)}}")
     cells.append(_user_code(
         """\
 if tracks is not None:
-    ki = node_names.index("thorax") if "thorax" in node_names else 0
+    ki = ANCHOR
     colours = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     ax = axes[0]
@@ -418,7 +424,7 @@ if not perframe.empty and "zone" in perframe.columns:
     cells.append(_user_code(
         """\
 if tracks is not None:
-    ki = node_names.index("thorax") if "thorax" in node_names else 0
+    ki = ANCHOR
     rows = []
     for t, name in enumerate(track_names):
         xy = tracks[:, t, ki, :]
@@ -545,7 +551,8 @@ def build_experiment_notebook(exp: Experiment) -> Path:
     return _build_notebook(path, lambda: _experiment_notebook_cells(exp))
 
 
-def build_per_video_notebook(exp: Experiment, vid_id: str) -> Path:
+def build_per_video_notebook(exp: Experiment, vid_id: str,
+                             anchor_node: Optional[str] = None) -> Path:
     """Build or rebuild a per-video notebook."""
     if not _HAS_NBFORMAT:
         raise ImportError("nbformat is required. Install with: pip install nbformat")
@@ -553,7 +560,8 @@ def build_per_video_notebook(exp: Experiment, vid_id: str) -> Path:
     if vid_dir is None:
         raise ValueError(f"Video '{vid_id}' not in experiment.")
     path = vid_dir / "notebook.ipynb"
-    return _build_notebook(path, lambda: _per_video_notebook_cells(exp, vid_id))
+    return _build_notebook(
+        path, lambda: _per_video_notebook_cells(exp, vid_id, anchor_node))
 
 
 def _build_notebook(path: Path, cell_factory) -> Path:

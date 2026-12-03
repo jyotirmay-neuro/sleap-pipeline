@@ -46,7 +46,7 @@ from matplotlib.colors import Normalize, TwoSlopeNorm
 
 from sleap_pipeline import palette as P
 from sleap_pipeline.coord_transform import CoordTransform
-from sleap_pipeline.utils import node_idx
+
 
 try:
     import imageio
@@ -318,7 +318,8 @@ class PlotGenerator:
         self.objects = analysis_cfg.get("objects", [])
         self.track_cols = pipeline_cfg.get("colours", {}).get("tracks", [])
         self.mcfg = pipeline_cfg.get("metrics", {})
-        self._ti = node_idx(node_names, "thorax", 0)
+        from sleap_pipeline.body import resolve_anchor
+        self._ti = resolve_anchor(node_names, pipeline_cfg)
         # Optional arena calibration. When absent everything stays in pixels
         # and every axis label says so, rather than implying a physical scale.
         ppm = self.mcfg.get("px_per_mm")

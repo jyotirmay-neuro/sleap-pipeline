@@ -237,9 +237,16 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
     except Exception as _exc:
         logging.debug(f"movement bridge skipped: {_exc}")
 
+    from sleap_pipeline.expansion import load_position_source
+    source = load_position_source(output_dir)
+    if source is not None and source.shape[:2] != full_tracks.shape[:2]:
+        logging.warning("position_source.npy does not match the tracks; ignoring it")
+        source = None
+
     mc = MetricsCalculator(analysis_config, cfg, node_names, transform)
     (perframe_df, rolling_df, cumulative_df, summary_df,
-     interanimal_df, zone_trans_df) = mc.compute(full_tracks, movement_ds=movement_ds)
+     interanimal_df, zone_trans_df) = mc.compute(full_tracks, movement_ds=movement_ds,
+                                                 position_source=source)
 
     save_csvs(output_dir, perframe_df, rolling_df, cumulative_df,
               summary_df, interanimal_df, zone_trans_df)
