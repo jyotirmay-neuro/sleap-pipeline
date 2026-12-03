@@ -99,7 +99,7 @@ def test_expand_and_report_runs_with_config(post, tmp_path):
     """It referenced a `cfg` it was never given, so rendering raised NameError."""
     tracks = np.full((10, 2, 5, 2), 50.0, dtype=np.float32)
     args = SimpleNamespace(video_source=tmp_path / "missing.mp4")
-    post._expand_and_report(args, {}, tmp_path, tracks, [tracks], C_NODES,
+    post._expand_and_report(args, {}, tmp_path, tracks, [tracks.shape[0]], C_NODES,
                             ["track_0", "track_1"], 5, 20.0, 1.0, False, 2)
     assert (tmp_path / "metrics_perframe.csv").exists()
 

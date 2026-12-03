@@ -26,18 +26,36 @@ Anchor node: linking, trails and velocity reduce each animal to one part. It is
 trained around (thorax on the 3-node model, c3 on the 5-node one). See
 ``resolve_anchor``.
 
+Stages
+------
+  --stage all     (default) everything below in one go, for runs with no hand
+                  correction.
+  --stage link    Phases A-C, then export the linked tracks to correction/ for
+                  `diplomat tweak`, and stop on the motion-shortened timeline.
+  --stage expand  apply any hand edits found in correction/ (no re-linking, so
+                  the animals keep their numbers), then Phases D-E and metrics.
+  ('quality' is accepted as the old name of 'link'.)
+
 Output
 ------
   <session_dir>/
-    stitched_shortened_tracks.h5
-    full_length_tracks.h5
-    labelled_video.mp4
+    stitched_shortened_tracks.h5   linked tracks, motion-shortened timeline
+    track_quality.csv              coverage, support, duplicates, jumps
+    correction/                    tracks_NNN.csv for diplomat tweak, README.txt,
+                                   baseline.npz; applied.csv once edits are applied
+    full_length_tracks.h5          tracks on the original timeline + position_source
     metrics_perframe.csv
+    labelled_video.mp4
+    *.uncorrected.*                the outputs from before the first applied edit
+  <session_dir>/diplomat_predictions/
+    motion_shortened_NNN.raw.csv   the tracker's own output, kept for comparison
 
 Usage
 -----
   python 03_post_processing.py SESSION_DIR
       [--config workflow_config.yaml]
+      [--stage all|link|expand]
+      [--force]                   re-link over hand edits (kept in a dated copy)
       [--max-animals N]
       [--skip-video]              skip labelled video generation
       [--video-source PATH]       override video for rendering
@@ -47,8 +65,10 @@ import argparse
 import csv
 import json
 import logging
+import shutil
 import subprocess
 import sys
+import time
 from collections import deque
 from functools import lru_cache
 from itertools import combinations
@@ -181,8 +201,10 @@ def parse_diplomat_csv(csv_path: Path) -> Tuple[np.ndarray, list, list]:
         for ti, track in enumerate(track_names):
             for ni, node in enumerate(node_names):
                 if (track, node, "likelihood") in df.columns:
-                    lh = df[(track, node, "likelihood")].values
-                    mask = lh < 0.1
+                    lh = df[(track, node, "likelihood")].values.astype(np.float64)
+                    # A NaN likelihood is missing too, not a position: an editor
+                    # handed NaN coordinates saves (0, 0) with likelihood NaN.
+                    mask = ~(lh >= 0.1)
                     arr[mask, ti, ni, :] = np.nan
 
     return arr, node_names, track_names
@@ -1218,18 +1240,281 @@ def compute_basic_metrics(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Manual correction: export linked tracks, take edits back without re-linking
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Order of work: tune tracking, repair what post-processing can, and correct by
+# hand only what is left. So the hand pass edits the *linked* tracks, the ones
+# every figure uses, with DIPLOMAT's light editor:
+#
+#   03 --stage link  →  diplomat tweak on correction/tracks_NNN.csv  →  03 --stage expand
+#
+# `--stage link` writes correction/tracks_NNN.csv per motion-shortened video in
+# DIPLOMAT's own CSV layout, slot k = animal Ak. `tweak` saves its edits back
+# into that file. `--stage expand` compares each file with what was exported:
+# unedited, it behaves exactly as before; edited, it takes the file's tracks as
+# the identities (linking is not idempotent, so re-linking could renumber the
+# animals the person just fixed), keeps the earlier outputs as *.uncorrected.*,
+# and writes correction/applied.csv so the edit is on the record.
+#
+# `diplomat interact` is different: it re-runs tracking on the raw state and
+# writes over diplomat_predictions/motion_shortened_NNN.csv with no copy kept.
+# The first time this script reads a tracking CSV it keeps it as
+# motion_shortened_NNN.raw.csv (02 also writes one as it tracks), and says so
+# whenever the CSV no longer matches that copy.
+
+CORRECTION_DIR = "correction"
+RAW_SUFFIX = ".raw.csv"
+# A no-edit tweak save round-trips exactly; anything below this is not an edit.
+EDIT_TOLERANCE_PX = 1e-3
+# Outputs an applied correction replaces. The first application keeps these as
+# <stem>.uncorrected<suffix>, so the uncorrected run stays comparable.
+CORRECTED_OUTPUTS = ("stitched_shortened_tracks.h5", "full_length_tracks.h5",
+                     "metrics_perframe.csv", "track_quality.csv",
+                     "labelled_video.mp4")
+
+
+def tracking_csvs(pred_dir: Path) -> List[Path]:
+    """DIPLOMAT's tracking CSVs, without the raw copies kept beside them."""
+    csvs = sorted(p for p in pred_dir.glob("motion_shortened_*.csv")
+                  if not p.name.endswith(RAW_SUFFIX))
+    if not csvs:
+        # Older runs used a *.diplomat.csv suffix.
+        csvs = sorted(pred_dir.glob("*.diplomat.csv"))
+    return csvs
+
+
+def raw_copy_path(csv_path: Path) -> Path:
+    return csv_path.with_name(csv_path.name[:-len(".csv")] + RAW_SUFFIX)
+
+
+def keep_raw_copy(csv_path: Path) -> bool:
+    """Keep the tracker's own output once, and report when the CSV has changed.
+
+    Returns True when the CSV differs from the raw copy, i.e. it was edited
+    after tracking (normally by ``diplomat interact``).
+    """
+    raw = raw_copy_path(csv_path)
+    if not raw.exists():
+        shutil.copy2(csv_path, raw)
+        log.info(f"  kept the tracker's output as {raw.name}")
+        return False
+    if raw.read_bytes() == csv_path.read_bytes():
+        return False
+    log.warning(f"  {csv_path.name} differs from {raw.name}: it was edited after "
+                f"tracking (diplomat interact?). Using the edited file; the "
+                f"tracker's own output is still in {raw.name}.")
+    return True
+
+
+def to_diplomat_frame(tracks: np.ndarray, node_names: list) -> pd.DataFrame:
+    """Tracks in DIPLOMAT's CSV layout, the way DIPLOMAT itself writes them.
+
+    Columns are (Body<k>, part, x|y|likelihood) with Body<k> = animal A<k>.
+    DIPLOMAT never writes NaN: a part it did not find has likelihood 0 *and* a
+    position. Exporting NaN instead makes `tweak` save (0, 0) with a NaN
+    likelihood, which reads back as a phantom part in the image corner. So a
+    missing part gets likelihood 0 at its last known position (the next known
+    one before it is first seen; 0 if it never is).
+    """
+    n_frames, n_tracks, n_nodes, _ = tracks.shape
+    present = ~np.isnan(tracks).any(axis=-1)                   # (F, T, N)
+    flat = pd.DataFrame(tracks.reshape(n_frames, -1))
+    filled = flat.ffill().bfill().fillna(0.0).to_numpy(np.float32)
+    filled = filled.reshape(n_frames, n_tracks, n_nodes, 2)
+    data = np.concatenate([filled, present[..., None].astype(np.float32)], axis=-1)
+    columns = pd.MultiIndex.from_tuples(
+        [(f"Body{t + 1}", node, coord)
+         for t in range(n_tracks) for node in node_names
+         for coord in ("x", "y", "likelihood")])
+    return pd.DataFrame(data.reshape(n_frames, -1), columns=columns)
+
+
+def _video_chunks(session_dir: Path) -> List[Path]:
+    """The motion-shortened videos, found the way 02 finds them."""
+    for d in (session_dir / "motion_chunks", session_dir / "videos", session_dir):
+        chunks = sorted(d.glob("motion_shortened_*.avi"))
+        if chunks:
+            return chunks
+    return []
+
+
+def _same_tracks(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Per (frame, animal, part): True where a and b hold the same position."""
+    a_nan, b_nan = np.isnan(a).any(axis=-1), np.isnan(b).any(axis=-1)
+    with np.errstate(invalid="ignore"):
+        close = (np.abs(a - b) <= EDIT_TOLERANCE_PX).all(axis=-1)
+    return (a_nan & b_nan) | (~a_nan & ~b_nan & close)
+
+
+def _correction_files(cdir: Path) -> List[Path]:
+    return sorted(cdir.glob("tracks_*.csv"))
+
+
+def read_corrections(session_dir: Path, node_names: list) -> Optional[dict]:
+    """What correction/ holds, or None if nothing was exported there.
+
+    Returns ``{"baseline", "tracks", "edited", "chunk_frames"}``: the tracks as
+    exported, as they are now, and whether they differ beyond round-off.
+    """
+    cdir = session_dir / CORRECTION_DIR
+    baseline_path = cdir / "baseline.npz"
+    files = _correction_files(cdir)
+    if not baseline_path.exists() or not files:
+        return None
+    with np.load(baseline_path) as z:
+        baseline = z["tracks"]
+        chunk_frames = [int(n) for n in z["chunk_frames"]]
+        exported_nodes = [str(n) for n in z["node_names"]]
+    if exported_nodes != list(node_names):
+        raise ValueError(f"{CORRECTION_DIR}/ was exported with parts {exported_nodes}, "
+                         f"the tracks now have {list(node_names)}")
+
+    pieces = []
+    for path in files:
+        arr, nodes, _ = parse_diplomat_csv(path)
+        if list(nodes) != list(node_names):
+            raise ValueError(f"{path.name} has parts {list(nodes)}, expected {list(node_names)}")
+        pieces.append(arr)
+    tracks = np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+    if tracks.shape != baseline.shape:
+        raise ValueError(f"{CORRECTION_DIR}/ holds tracks of shape {tracks.shape}, "
+                         f"exported {baseline.shape}: an animal or frames were "
+                         f"added or removed, which this step cannot reconcile")
+    edited = not bool(_same_tracks(tracks, baseline).all())
+    return {"baseline": baseline, "tracks": tracks, "edited": edited,
+            "chunk_frames": chunk_frames}
+
+
+def guard_correction(session_dir: Path, node_names: Optional[list], force: bool) -> None:
+    """Refuse to re-link over hand edits, unless forced; then keep them aside.
+
+    Re-linking writes new tracks and a fresh export, which would orphan an edit
+    made against the old ones. With ``force`` the whole correction/ folder and
+    the *.uncorrected.* outputs move to correction.<timestamp>/ first.
+    """
+    cdir = session_dir / CORRECTION_DIR
+    if not cdir.exists():
+        return
+    edited = True                     # unreadable or mismatched: assume edits
+    try:
+        found = read_corrections(session_dir, node_names) if node_names else None
+        edited = bool(found and found["edited"])
+    except (ValueError, KeyError, OSError) as e:
+        log.warning(f"  could not compare {CORRECTION_DIR}/ with its export: {e}")
+    if not edited:
+        return
+    if not force:
+        log.error(f"{CORRECTION_DIR}/ holds hand edits. Re-linking would orphan "
+                  f"them. Run --stage expand to apply them, or add --force to "
+                  f"re-link anyway (the edits are kept in a dated copy).")
+        sys.exit(1)
+    kept = session_dir / f"{CORRECTION_DIR}.{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.move(str(cdir), str(kept))
+    for name in CORRECTED_OUTPUTS:
+        p = _uncorrected_path(session_dir / name)
+        if p.exists():
+            shutil.move(str(p), str(kept / p.name))
+    log.warning(f"  --force: hand edits moved to {kept.name}/ before re-linking")
+
+
+def export_for_correction(session_dir: Path, tracks: np.ndarray, node_names: list,
+                          chunk_frames: List[int]) -> Path:
+    """Write the linked tracks for `diplomat tweak`, one CSV per video."""
+    cdir = session_dir / CORRECTION_DIR
+    cdir.mkdir(exist_ok=True)
+    for old in _correction_files(cdir):
+        old.unlink()
+    np.savez_compressed(cdir / "baseline.npz", tracks=tracks,
+                        node_names=np.array(node_names),
+                        chunk_frames=np.array(chunk_frames))
+
+    videos = _video_chunks(session_dir)
+    lines = [
+        "Hand correction for this session",
+        "================================",
+        "",
+        "Each tracks_NNN.csv holds the linked tracks of motion_shortened_NNN.avi,",
+        "in DIPLOMAT's CSV layout. Body<k> in the file is animal A<k> everywhere",
+        "else. Open one in DIPLOMAT's light editor; it saves back into the file:",
+        "",
+    ]
+    start = 0
+    for i, n in enumerate(chunk_frames):
+        out = cdir / f"tracks_{i:03d}.csv"
+        to_diplomat_frame(tracks[start:start + n], node_names).to_csv(out, index=False)
+        start += n
+        video = videos[i] if i < len(videos) else Path(f"motion_shortened_{i:03d}.avi")
+        lines.append(f'  diplomat tweak -v "{video}" -c "{out}"')
+    lines += [
+        "",
+        "Then apply the edits:",
+        "",
+        f'  python 03_post_processing.py "{session_dir}" --stage expand',
+        "",
+        "Unedited files change nothing. Edited ones are taken as they are, with no",
+        "re-linking, so the animals keep the numbers you gave them. The outputs from",
+        "before the edit are kept as *.uncorrected.*, and applied.csv lists what",
+        "changed per animal and part.",
+    ]
+    (cdir / "README.txt").write_text("\n".join(lines) + "\n")
+    log.info(f"  Saved: {CORRECTION_DIR}/ ({len(chunk_frames)} file(s) for diplomat tweak)")
+    return cdir
+
+
+def edits_table(before: np.ndarray, after: np.ndarray, node_names: list,
+                track_names: list) -> pd.DataFrame:
+    """Per animal and part: how many frames a correction moved, added, removed."""
+    b_has = ~np.isnan(before).any(axis=-1)
+    a_has = ~np.isnan(after).any(axis=-1)
+    same = _same_tracks(before, after)
+    rows = []
+    for ti, animal in enumerate(track_names):
+        for ni, part in enumerate(node_names):
+            b, a, s = b_has[:, ti, ni], a_has[:, ti, ni], same[:, ti, ni]
+            rows.append({
+                "animal": animal, "part": part,
+                "frames_changed": int((~s).sum()),
+                "moved": int((b & a & ~s).sum()),
+                "added": int((~b & a).sum()),
+                "removed": int((b & ~a).sum()),
+            })
+    return pd.DataFrame(rows)
+
+
+def _uncorrected_path(path: Path) -> Path:
+    return path.with_name(f"{path.stem}.uncorrected{path.suffix}")
+
+
+def keep_uncorrected(session_dir: Path) -> None:
+    """Keep the outputs from before the first applied correction, once."""
+    for name in CORRECTED_OUTPUTS:
+        src = session_dir / name
+        dst = _uncorrected_path(src)
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+            log.info(f"  kept {dst.name}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # HDF5 I/O
 # ══════════════════════════════════════════════════════════════════════════════
 
 def save_h5(path: Path, tracks: np.ndarray, node_names: list, track_names: list = None,
-            source: Optional[np.ndarray] = None):
+            source: Optional[np.ndarray] = None,
+            chunk_frames: Optional[List[int]] = None):
     """Save tracks to HDF5 in standard format.
 
     ``source`` is the (frames, animals) record of where each position came
     from, saved as ``position_source`` with the codes in its ``codes``
     attribute, so readers can separate what was tracked from what was filled.
+
+    ``chunk_frames`` records how many frames each motion-shortened video
+    contributed, so expansion can find each chunk's frame remap again later.
     """
     with h5py.File(path, "w") as f:
+        if chunk_frames:
+            f.attrs["chunk_frames"] = np.asarray(chunk_frames, dtype=np.int64)
         f.create_dataset("tracks", data=tracks, compression="gzip")
         f.create_dataset("node_names", data=np.array(node_names, dtype="S"))
         if track_names:
@@ -1250,6 +1535,14 @@ def load_h5(path: Path):
                  if "track_names" in f else
                  [f"track_{i}" for i in range(tracks.shape[1])])
     return tracks, nodes, names
+
+
+def load_chunk_frames(path: Path) -> Optional[List[int]]:
+    """Frames per motion-shortened video, as recorded when the tracks were linked."""
+    with h5py.File(path, "r") as f:
+        if "chunk_frames" in f.attrs:
+            return [int(n) for n in f.attrs["chunk_frames"]]
+    return None
 
 
 def _get_total_orig_frames(session_dir: Path) -> int:
@@ -1299,14 +1592,20 @@ def main():
     ap.add_argument("--max-animals", type=int, default=None)
     ap.add_argument("--skip-video", action="store_true")
     ap.add_argument(
-        "--stage", choices=("quality", "expand", "all"), default="all",
-        help="quality: stitch + link, then stop on the motion-shortened "
-             "timeline so the correction editor works on the same frames. "
-             "expand: resume from stitched_shortened_tracks.h5 and produce "
-             "full-length tracks, metrics and video. all: both, for runs with "
-             "no correction step.")
+        "--stage", choices=("link", "quality", "expand", "all"), default="all",
+        help="link: stitch + link, export the linked tracks to correction/ for "
+             "`diplomat tweak`, and stop on the motion-shortened timeline. "
+             "('quality' is the old name.) expand: resume from "
+             "stitched_shortened_tracks.h5, apply any edits made in "
+             "correction/, and produce full-length tracks, metrics and video. "
+             "all: both in one go, for runs with no correction step.")
+    ap.add_argument("--force", action="store_true",
+                    help="with link/all: re-link even though correction/ holds "
+                         "hand edits; they are kept in correction.<timestamp>/")
     ap.add_argument("--video-source", type=Path, default=None)
     args = ap.parse_args()
+    if args.stage == "quality":
+        args.stage = "link"
 
     cfg = _load_config(args.config)
     sd = args.session_dir
@@ -1327,14 +1626,42 @@ def main():
     if args.stage == "expand":
         stitched_path = sd / "stitched_shortened_tracks.h5"
         if not stitched_path.exists():
-            log.error(f"{stitched_path.name} not found — run --stage quality first")
+            log.error(f"{stitched_path.name} not found — run --stage link first")
             sys.exit(1)
         stitched, node_names, track_names = load_h5(stitched_path)
         log.info(f"Resuming from {stitched_path.name}: shape {stitched.shape}")
         anchor_idx = resolve_anchor(node_names, cfg)
-        # One "chunk" spanning the shortened timeline: the frame remap is keyed
-        # by shortened index, which is what this array already is.
-        _expand_and_report(args, cfg, sd, stitched, [stitched], node_names,
+        # The frame remaps are per motion-shortened video, so expansion needs
+        # each video's length. Tracks linked before that was recorded span one
+        # video, the default, and are treated as a single chunk.
+        chunk_frames = load_chunk_frames(stitched_path) or [stitched.shape[0]]
+
+        found = read_corrections(sd, node_names)
+        if found and found["edited"]:
+            track_names = animal_names(stitched.shape[1])
+            log.info(f"Applying hand edits from {CORRECTION_DIR}/ (no re-linking)")
+            keep_uncorrected(sd)
+            applied = edits_table(found["baseline"], found["tracks"], node_names,
+                                  track_names)
+            applied.to_csv(sd / CORRECTION_DIR / "applied.csv", index=False)
+            changed = applied.groupby("animal")["frames_changed"].sum()
+            log.info("  Animal-frames changed per part, summed: "
+                     + ", ".join(f"{a} {n}" for a, n in changed.items()))
+            stitched = found["tracks"]
+            chunk_frames = found["chunk_frames"]
+            save_h5(stitched_path, stitched, node_names, track_names,
+                    np.where(_has_position(stitched), TRACKED, MISSING).astype(np.uint8),
+                    chunk_frames)
+            expected, _ = expected_link_distances(node_names, cfg, stitched)
+            positions, support = body_positions(stitched, node_names, cfg, anchor_idx,
+                                                expected=expected)
+            track_quality_report(positions, support, expected, fps, track_names) \
+                .to_csv(sd / "track_quality.csv", index=False)
+            log.info("  Saved: corrected stitched_shortened_tracks.h5, track_quality.csv")
+        elif found:
+            log.info(f"  {CORRECTION_DIR}/ is unedited — nothing to apply")
+
+        _expand_and_report(args, cfg, sd, stitched, chunk_frames, node_names,
                            track_names, max_interp, fps, freeze_thresh,
                            skip_video, anchor_idx)
         return
@@ -1345,11 +1672,9 @@ def main():
         log.error(f"No diplomat_predictions/ in {sd}")
         sys.exit(1)
 
-    # Match output of 02_diplomat_track.py: motion_shortened_NNN.csv
-    # Fall back to legacy *.diplomat.csv suffix for older runs.
-    csvs = sorted(pred_dir.glob("motion_shortened_*.csv"))
-    if not csvs:
-        csvs = sorted(pred_dir.glob("*.diplomat.csv"))
+    # Match output of 02_diplomat_track.py: motion_shortened_NNN.csv, not the
+    # .raw.csv copies beside them.
+    csvs = tracking_csvs(pred_dir)
     if not csvs:
         log.error("No tracking CSV files found in diplomat_predictions/")
         sys.exit(1)
@@ -1360,12 +1685,17 @@ def main():
     track_names = None
 
     for csv_path in csvs:
+        keep_raw_copy(csv_path)
         arr, nodes, tracks_n = parse_diplomat_csv(csv_path)
         chunk_arrays.append(arr)
         if node_names is None:
             node_names = nodes
             track_names = tracks_n
         log.info(f"  {csv_path.name}: {arr.shape}")
+
+    # Before anything is overwritten: hand edits made against the current
+    # links must not be orphaned by re-linking.
+    guard_correction(sd, node_names, args.force)
 
     anchor_idx = resolve_anchor(node_names, cfg)
     expected, geometry_source = expected_link_distances(node_names, cfg, chunk_arrays[0])
@@ -1391,8 +1721,10 @@ def main():
     )
 
     track_names = animal_names(stitched.shape[1])
+    chunk_frames = [arr.shape[0] for arr in chunk_arrays]
     save_h5(sd / "stitched_shortened_tracks.h5", stitched, node_names, track_names,
-            np.where(_has_position(stitched), TRACKED, MISSING).astype(np.uint8))
+            np.where(_has_position(stitched), TRACKED, MISSING).astype(np.uint8),
+            chunk_frames)
     log.info("  Saved: stitched_shortened_tracks.h5")
 
     # Linking reorders tracks, so the report is built from the final ones.
@@ -1402,19 +1734,21 @@ def main():
     quality.to_csv(sd / "track_quality.csv", index=False)
     log.info("  Saved: track_quality.csv\n" + quality.to_string(index=False))
 
-    if args.stage == "quality":
-        log.info("Stage 'quality' complete — tracks are on the motion-shortened "
-                 "timeline, ready for correction. Re-run with --stage expand "
-                 "once corrections are done.")
+    export_for_correction(sd, stitched, node_names, chunk_frames)
+
+    if args.stage == "link":
+        log.info(f"Stage 'link' complete — tracks are on the motion-shortened "
+                 f"timeline. To correct by hand, see {CORRECTION_DIR}/README.txt; "
+                 f"then run --stage expand.")
         return
 
-    _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
+    _expand_and_report(args, cfg, sd, stitched, chunk_frames, node_names,
                        track_names, max_interp, fps, freeze_thresh,
                        skip_video, anchor_idx)
 
 
 
-def _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
+def _expand_and_report(args, cfg, sd, stitched, chunk_frames, node_names,
                        track_names, max_interp, fps, freeze_thresh,
                        skip_video, anchor_idx):
     """Expand to the original timeline, then derive metrics and video.
@@ -1434,8 +1768,7 @@ def _expand_and_report(args, cfg, sd, stitched, chunk_arrays, node_names,
         full = stitched
         source = np.where(_has_position(full), TRACKED, MISSING).astype(np.uint8)
     else:
-        chunk_frames = [arr.shape[0] for arr in chunk_arrays]
-        short_to_orig = _build_short_to_orig(remaps, chunk_frames)
+        short_to_orig = _build_short_to_orig(remaps, list(chunk_frames))
         total_frames = _get_total_orig_frames(sd)
         if total_frames == 0:
             total_frames = max(short_to_orig.values()) + 1 if short_to_orig else stitched.shape[0]

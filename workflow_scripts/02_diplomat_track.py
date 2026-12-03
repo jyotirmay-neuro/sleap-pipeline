@@ -373,6 +373,11 @@ def _collect_outputs(chunk: Path, out_csv: Path,
 
     shutil.move(str(produced[-1]), str(out_csv))
     log.info(f"  wrote: {out_csv}")
+    # `diplomat interact` later saves its corrections over out_csv and keeps no
+    # copy; this one is the tracker's own output. 03 reads it to tell the two
+    # apart. Rewritten on every tracking run, so it always matches the tracker.
+    raw = out_csv.with_name(out_csv.name[:-len(".csv")] + ".raw.csv")
+    shutil.copy2(out_csv, raw)
 
     _collect_state_file(chunk, out_csv, dipui_path, started_at)
     return True
