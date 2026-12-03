@@ -191,6 +191,15 @@ def list_reference_scripts() -> List[Tuple[str, dict]]:
         except OSError:
             continue
         meta = _parse_header(source)
+        # Discover the public callable without importing optional dependencies.
+        import ast
+        tree = ast.parse(source)
+        functions = [node.name for node in tree.body
+                     if isinstance(node, ast.FunctionDef)]
+        compute = next((name for name in functions if name.startswith("compute_")), None)
+        if compute:
+            meta["callable_import"] = f"from sleap_pipeline.reference.{path.stem} import {compute}"
+            meta["callable_example"] = f"{compute}(perframe_df=perframe, fps=FPS)"
         # Also pick up CITATIONS lines (multi-line)
         citations = []
         for line in source.splitlines():

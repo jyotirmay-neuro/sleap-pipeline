@@ -285,3 +285,14 @@ It is vendored rather than depended on because the pipeline needs fixes that are
 ## License
 
 This project is licensed under **GPL-3.0**. The `src/sleap_pipeline/argos/` directory is derived from Argos and licensed under **GPL-3.0**.
+
+## Additional reference analyses
+
+The reference library includes callable activity, rotarod and anxiety summaries.
+Use `--list-reference` to find them and `--add-block NAME` to copy a notebook example.
+
+- `circadian_locomotion.compute_circadian` integrates speed into activity bins and counts rest bouts. A fixed-period cosinor estimate requires two full cycles and six observed bins. Time zero defines the phase reference.
+- `rotarod.compute_rotarod` flags sustained detection loss for video review and reports rolling position stability. Supply `position_source` when positions have been filled. Verify fall candidates against the recording.
+- `anxiety_composite.compute_anxiety_composite` combines standardized OFT and EPM components. Supply reference means and standard deviations from your chosen cohort for cross-session scores. Within-recording normalization requires multiple animals with variable measurements. Undefined components are omitted and the component count is reported.
+
+See [BACKLOG.md](BACKLOG.md) for remaining validation and analysis work.
