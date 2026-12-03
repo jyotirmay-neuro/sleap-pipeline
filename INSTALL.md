@@ -57,55 +57,21 @@ You should see `CUDA: True` and your GPU name.
 
 ---
 
-## Step 3: Install SLEAP
+## Steps 3 and 4: Install the toolkit and inference dependencies
 
-SLEAP provides multi-animal pose estimation for Step 4 (neural network inference).
-
-```bash
-pip install "sleap[nn]"
-```
-
-This installs the `sleap track` CLI command and the `sleap-nn` inference backend.
-
-**Verify:**
+From the repository checkout, run:
 
 ```bash
-sleap --version
-python -c "import sleap_io; print(f'sleap-io: {sleap_io.__version__}')"
+pip install -e ".[sleap,gui]"
+sleap-pipeline --check-deps
+diplomat --help
 ```
 
-### SLEAP model paths
+The toolkit installs its vendored DIPLOMAT package and CLI. Remove any separately installed `diplomat-track` distribution from this environment before installing the toolkit so the two packages do not compete for the same Python import. Keep TensorFlow out of the inference environment to avoid conflicts with torchvision.
 
-You will need the paths to trained centroid and instance models. These are directories produced by SLEAP training, typically:
+For Step 4, set `diplomat.models` to your SLEAP-NN training directories, each containing `training_config.yaml` and `best.ckpt`. For top-down models, list the centroid directory first and the centered-instance directory second. Install `sleap[nn]` if you select the optional `sleap` backend.
 
-```
-centroid_model/
-    training_config.json
-    best_model.h5
-instance_model/
-    training_config.json
-    best_model.h5
-```
-
-Set these in `pipeline_config.yaml` after installation (Step 6). If you need to train models, use the SLEAP GUI (`sleap-label`) — see the [SLEAP documentation](https://docs.sleap.ai).
-
----
-
-## Step 4: Install the SLEAP Tracking Pipeline
-
-```bash
-# Clone the repository
-git clone https://github.com/jyotirmay-neuro/sleap-pipeline.git
-cd sleap-pipeline
-
-# Install in editable (development) mode
-pip install -e .
-```
-
-This installs the `sleap-pipeline` command and all pipeline dependencies:
-numpy, scipy, pandas, scikit-learn, opencv-contrib-python-headless, sleap-io, h5py, shapely, napari, magicgui, matplotlib, PyQt5, pytesseract, pyyaml, tqdm, nbformat, dask.
-
-> **Note on motion detection:** The pipeline includes its own motion detection module (derived from [Argos](https://github.com/subhacom/argos)). No separate Argos installation is needed.
+Step 6 needs wxPython and a desktop display. On conda, use `conda install -c conda-forge wxpython`. The toolkit also offers the `diplomat-ui` extra on platforms where wxPython is available through pip. Step 1 uses napari with Qt.
 
 ### Install Tesseract OCR Engine
 
@@ -248,19 +214,17 @@ conda activate sleap-pipeline
 # 2. GPU stack
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
-# 3. SLEAP (for Step 4 inference)
-pip install "sleap[nn]"
-
+# The toolkit extra installs the inference dependencies.
 # 4. This pipeline (installs all remaining deps automatically)
 git clone https://github.com/jyotirmay-neuro/sleap-pipeline.git
 cd sleap-pipeline
-pip install -e .
+pip install -e ".[sleap,gui]"
 
 # 5. Tesseract OCR engine (for timestamp validation in Step 2)
 conda install tesseract -c conda-forge -y
 
 # 6. Optional: Cython acceleration for faster motion detection
-pip install cython       # also need a C compiler — see Step 6 above
+pip install cython       # also need a C compiler — see Step 5 above
 sleap-pipeline --build-ext
 
 # 7. Verify
@@ -280,7 +244,7 @@ To update the pipeline:
 ```bash
 cd /path/to/sleap-pipeline
 git pull
-pip install -e .
+pip install -e ".[sleap,gui]"
 # Rebuild Cython extension if updated
 sleap-pipeline --build-ext
 ```
@@ -288,7 +252,7 @@ sleap-pipeline --build-ext
 To update SLEAP:
 
 ```bash
-pip install --upgrade "sleap[nn]"
+pip install --upgrade sleap-nn
 ```
 
 ---

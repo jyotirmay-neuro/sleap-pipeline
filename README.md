@@ -12,7 +12,7 @@ Process multi-video experiments with:
 - **Stitched tracks** — identity tracking across chunks
 - **Full reconstruction** — map back to original timeline
 - **Metrics & plots** — velocity, zones, distances, ethograms
-- **Interactive correction** — napari viewer with breakpoint navigation
+- **Interactive correction** — edit linked identities in DIPLOMAT tweak
 - **Per-video + aggregate analysis** — Jupyter notebooks per-video + cross-video
 
 ---
@@ -24,10 +24,11 @@ Process multi-video experiments with:
 | 1 | step01_roi_selection | ROI zones, objects, crop region (napari GUI) |
 | 2 | step02_merge_crop | Merge chunks → OCR timestamps → crop |
 | 3 | step03_motion_detect | Motion detection → chunk into shortened videos |
-| 4 | step04_sleap_inference | SLEAP neural net pose estimation |
-| 5 | step05_stitch_merge | Stitch chunks → reconstruct full-length → metrics |
-| 6 | step06_notebook | Per-video Jupyter notebook |
-| 7 | step07_visualization | napari track correction + breakpoint nav |
+| 4 | step04_sleap_inference | SLEAP-NN pose estimation with DIPLOMAT or SLEAP tracking |
+| 5 | step05_stitch_merge | Link fragments on the shortened timeline and write track quality |
+| 6 | step06_correction | Edit linked tracks with DIPLOMAT tweak or open tracker state in interact mode |
+| 7 | step07_expand_metrics | Expand to the original timeline, fill gaps and compute metrics |
+| 8 | step08_notebook | Generate the per-video notebook and figures |
 
 ---
 
@@ -54,13 +55,10 @@ conda activate sleap-pipeline
 # 2. GPU stack
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
-# 3. SLEAP
-pip install "sleap[nn]"
+# 3. Install the toolkit with inference and ROI GUI support
+pip install -e "/path/to/sleap-pipeline[sleap,gui]"
 
-# 4. This pipeline
-pip install -e /path/to/sleap-pipeline
-
-# 5. Verify
+# 4. Verify
 sleap-pipeline --check-deps
 ```
 
@@ -74,7 +72,7 @@ sleap-pipeline /data/my_exp --add-video /raw/vid02 --condition drug --rep 1
 
 # Edit config
 sleap-pipeline /data/my_exp --edit-config
-# Set sleap_inference.centroid_model, sleap_inference.instance_model
+# Set diplomat.models to the trained checkpoint directories
 
 # Run all videos
 sleap-pipeline /data/my_exp --video all
@@ -199,9 +197,28 @@ sleap-pipeline --version                             Show version
 
 ---
 
+## Correction and tracking quality
+
+DIPLOMAT is the default tracking backend. Set `diplomat.models` to the trained SLEAP-NN model directories. Use `tracking.anchor_node`, `tracking.body_chain` and `tracking.part_distances` to describe the model geometry. Set `diplomat.dipui_dir` to a local fast disk if tracker state is slow to write.
+
+Run Step 6 at a desktop with wxPython to edit the linked identities. The default `tweak` mode preserves the edited identities through Step 7. The optional `interact` mode uses disk-backed tracker state and can rerun tracking around edits. Step 5 writes `data/track_quality.csv`. Step 7 records per-animal provenance in `data/position_source.npy` using 0 for missing, 1 for tracked, 2 for interpolated and 3 for held.
+
+## Optional analyses
+
+```bash
+sleap-pipeline EXP --zone-use
+sleap-pipeline EXP --coupling all
+sleap-pipeline EXP --coupling all --pyspi fast
+sleap-pipeline EXP --tune-linking vid01 --trials 50
+```
+
+Zone and object summaries are written to `aggregate/zone_use/`. Coupling reports lagged velocity correlation and trail following by animal pair. Treat these as exploratory measures of association. The optional pyspi measures use speed series with missing values filled. Install the `coupling` extra for pyspi and the `tuning` extra for Optuna. Tuning writes a trial table alongside the video outputs and leaves the settings available for manual review.
+
+See the [standalone workflow](workflow_scripts/README.md) for the recording-specific scripts.
+
 ## Figures
 
-Step 6 writes a fixed set of figures to `<vid_dir>/plots/`, one figure per
+Step 8 writes a fixed set of figures to `<vid_dir>/plots/`, one figure per
 question rather than one file per animal per variant. Regenerate them at any
 time with `--figures <selection>`; nothing else needs to re-run.
 
@@ -261,7 +278,7 @@ All derived code is marked with attribution headers. The GPL-3.0 license text is
 
 `src/diplomat/` is a **vendored copy** of [DIPLOMAT](https://github.com/TravisWheelerLab/DIPLOMAT) by the **Travis Wheeler Lab**, licensed under **BSD-3-Clause** (license text at `src/diplomat/LICENSE`). It is installed as the top-level `diplomat` package and keeps its own `diplomat` command.
 
-It is vendored rather than depended on because the pipeline needs fixes that are not upstream yet: the in-progress native `sleap-nn` frontend on upstream `develop` did not run, and making it work also required repairing several long-standing bugs in DIPLOMAT's shared numpy helpers. Forked from upstream `db7ce36`; local changes are two commits, each documented in `src/diplomat/VENDORED.md` along with how to replay them onto a newer upstream. If you have `diplomat-track` installed from PyPI, uninstall it — two copies of the `diplomat` package will otherwise compete on `sys.path`.
+It is vendored rather than depended on because the pipeline needs fixes that are not upstream yet: the in-progress native `sleap-nn` frontend on upstream `develop` did not run, and making it work also required repairing several long-standing bugs in DIPLOMAT's shared numpy helpers. Forked from upstream `db7ce36`; local changes are documented in `src/diplomat/VENDORED.md` along with how to replay them onto a newer upstream. If you have `diplomat-track` installed from PyPI, uninstall it — two copies of the `diplomat` package will otherwise compete on `sys.path`.
 
 ---
 

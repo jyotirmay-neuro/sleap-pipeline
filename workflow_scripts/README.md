@@ -162,7 +162,7 @@ The session names (`pre_blocked`, `post_open`, `full_block`, …), the groups an
 the comparisons are those of the recording_rl design and are hard-coded in the
 script (`build_groups`, `COMPARISONS`, `SESSION_COLOURS`). For another design,
 edit those three. The measures themselves are general; the packaged app's
-`ExperimentAnalyzer` carries them for any experiment.
+`--zone-use` computes the generic measures across registered conditions.
 
 ## Configuration
 
