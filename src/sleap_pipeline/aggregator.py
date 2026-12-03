@@ -8,7 +8,6 @@ Usage::
 
     from sleap_pipeline.aggregator import Aggregator
     from sleap_pipeline.experiment import Experiment
-from sleap_pipeline.io_utils import read_metrics_csv
 
     exp = Experiment.load(Path("/data/my_exp"))
     agg = Aggregator(exp)

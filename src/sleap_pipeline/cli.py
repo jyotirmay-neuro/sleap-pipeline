@@ -153,6 +153,18 @@ def main(argv=None) -> int:
             return 1
         return 0
 
+    if getattr(args, "zone_use", False):
+        from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
+        pairs = [tuple(p) for p in args.compare_pairs] if args.compare_pairs else None
+        try:
+            written = ExperimentAnalyzer(exp).run_zone_use(pairs=pairs)
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        for name, path in written.items():
+            print(f"{name:<22} {path}")
+        return 0
+
     if args.compare_pairs and not getattr(args, "export_stats", False):
         from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
         from rich.table import Table
@@ -1265,6 +1277,11 @@ Utility:
     grp_agg.add_argument(
         "--export-stats", action="store_true",
         help="Export stats_report.json and stats_report.csv to aggregate/.",
+    )
+    grp_agg.add_argument(
+        "--zone-use", action="store_true",
+        help="Zone and object use per animal across conditions, with group "
+             "statistics, into aggregate/zone_use/.",
     )
     grp_agg.add_argument(
         "--aggregate-assay", metavar="ASSAY_NAME",

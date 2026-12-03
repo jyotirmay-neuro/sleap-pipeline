@@ -193,14 +193,13 @@ sleap_inference:
 # "diplomat" — DEFAULT. Pose estimation and identity assignment together,
 #              running Viterbi over the whole video instead of linking frame to
 #              frame. Holds identities better through occlusions, and writes a
-#              .dipui state file — which Step 7's correction UI requires, since
-#              it can re-run tracking on a corrected fragment.
+#              .dipui state file, which Step 6's interact mode needs.
 # "sleap"    — sleap-track: pose estimation, then frame-to-frame identity
-#              linking with the tracker configured above. No .dipui, so
-#              sessions tracked this way cannot be opened in the correction UI.
+#              linking with the tracker configured above. No .dipui, so only
+#              Step 6's tweak mode (the default) can correct it.
 #
-# Both write sleap_predictions/chunk_NNN.predictions.slp, so Steps 5, 6 and 8+
-# behave identically either way.
+# Both write sleap_predictions/chunk_NNN.predictions.slp, so Steps 5-8 behave
+# identically either way.
 tracking_backend: diplomat
 
 # Only read when tracking_backend is "diplomat".
@@ -524,3 +523,18 @@ labelled_video:
   trail_alpha_min:      10
   output_codec:         "mp4v"
   arena_crop:           true
+
+
+# ── Zone and object use across conditions (--zone-use) ───────────────────────
+# Per animal: time in each target zone, in neutral (the arena outside every
+# target zone), the target ratio, and interaction with objects (body within a
+# circle k x the object's diameter across). Compared between conditions with
+# Mann-Whitney U and a moving-block bootstrap CI over rolling windows; written
+# to aggregate/zone_use/ with a methods.md.
+cross_session:
+  window_min:            10.0             # rolling window width, minutes
+  step_min:              1.0              # rolling window step, minutes
+  min_bout_sec:          0.5              # shortest run that counts as a bout
+  interaction_diameters: [1.0, 2.0, 3.0]  # circle widths, x object diameter (sensitivity)
+  reported_diameter:     2.0              # the width quoted in the tables
+  neutral_zone_names:    [neutral]        # zones reported apart, not as targets

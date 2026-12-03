@@ -156,6 +156,95 @@ class ExperimentAnalyzer:
             n=n, individual_values=individual,
         )
 
+    # ── Zone and object use (ported from workflow_scripts/04_cross_session.py) ──
+
+    def _zone_use_session(self, entry: dict):
+        """One video as a cross_session session, or None when it is not expanded yet."""
+        import json
+
+        from sleap_pipeline.body import body_positions, expected_distances, resolve_anchor
+        from sleap_pipeline.config import load_with_override
+        from sleap_pipeline.cross_session import make_session
+        from sleap_pipeline.expansion import TRACKED, load_position_source
+        from sleap_pipeline.io_utils import load_slp_to_array
+
+        vid_id = entry["id"]
+        vid_dir = self.exp.get_video_dir(vid_id)
+        slp = vid_dir / "data" / "full_length_tracks.slp" if vid_dir else None
+        acfg_path = vid_dir / "analysis_config.json" if vid_dir else None
+        if not slp or not slp.exists() or not acfg_path.exists():
+            logger.info(f"{vid_id}: no full-length tracks or analysis_config yet; skipped")
+            return None, None
+        cfg = load_with_override(self.exp.shared_config_path(),
+                                 self.exp.video_override_path(vid_id))
+        acfg = json.loads(acfg_path.read_text())
+        n_animals = (cfg.get("tracking", {}) or {}).get("max_real_animals", 6)
+        tracks, nodes, labels = load_slp_to_array(slp, max_animals=n_animals)
+        if labels.tracks and len(labels.tracks) < tracks.shape[1]:
+            tracks = tracks[:, :len(labels.tracks)]
+        names = [t.name for t in labels.tracks][:tracks.shape[1]] or \
+            [f"A{t + 1}" for t in range(tracks.shape[1])]
+        expected, _ = expected_distances(nodes, cfg, tracks)
+        pos, _ = body_positions(tracks, nodes, cfg, resolve_anchor(nodes, cfg), expected)
+        source = load_position_source(vid_dir)
+        tracked = (source == TRACKED) if source is not None and \
+            source.shape == pos.shape[:2] else None
+        fps = float(acfg.get("fps") or entry.get("detected_fps")
+                    or cfg.get("tracking", {}).get("fps_fallback", 25.0))
+        session = make_session(vid_id, pos, fps, acfg.get("zones", []), acfg.get("objects", []),
+                               names, tracked, float(expected[0, -1]),
+                               entry.get("condition", ""))
+        return session, cfg
+
+    def run_zone_use(self, pairs: list[tuple[str, str]] | None = None,
+                     output_dir: Path | None = None) -> dict:
+        """Zone and object use per animal, compared across conditions.
+
+        Writes to ``aggregate/zone_use/``: per_animal_measures.csv,
+        rolling_windows.csv, group_stats.csv, learning_slopes.csv,
+        cutoff_sensitivity.csv and methods.md. See
+        :mod:`sleap_pipeline.cross_session` for the definitions. Returns the
+        paths written.
+        """
+        from itertools import combinations
+
+        from sleap_pipeline import cross_session as cs
+
+        out = Path(output_dir) if output_dir else self.agg_dir / "zone_use"
+        out.mkdir(parents=True, exist_ok=True)
+        sessions, opts = [], None
+        for entry in self.exp.list_videos():
+            session, cfg = self._zone_use_session(entry)
+            if session is not None:
+                sessions.append(session)
+                opts = opts or {**cs.DEFAULTS, **(cfg.get("cross_session", {}) or {})}
+        if not sessions:
+            raise FileNotFoundError(
+                "No video has full_length_tracks.slp and analysis_config.json yet. "
+                "Run the pipeline through Step 7 first.")
+
+        measures = pd.concat([cs.session_measures(s, opts) for s in sessions], ignore_index=True)
+        rolling = pd.concat([cs.rolling_windows(s, opts) for s in sessions], ignore_index=True)
+        cutoffs = [cs.cutoff_sensitivity(s, opts) for s in sessions]
+        cutoffs = pd.concat(cutoffs, ignore_index=True) if cutoffs else pd.DataFrame()
+        present = [c for c in (self.exp.conditions or sorted(measures["condition"].unique()))
+                   if c in set(measures["condition"])]
+        chosen = [tuple(p) for p in (pairs or self.exp.analysis_comparison_pairs)] \
+            or list(combinations(present, 2))
+        stats = cs.compare_groups(measures, rolling, chosen)
+        slopes = cs.learning_slopes(rolling)
+
+        written = {}
+        for name, df in (("per_animal_measures", measures), ("rolling_windows", rolling),
+                         ("group_stats", stats), ("learning_slopes", slopes),
+                         ("cutoff_sensitivity", cutoffs)):
+            path = out / f"{name}.csv"
+            df.to_csv(path, index=False)
+            written[name] = path
+        written["methods"] = cs.write_methods(sessions, out, opts, chosen)
+        logger.info(f"Zone use: {len(sessions)} video(s), {len(measures)} rows -> {out}")
+        return written
+
     def run_comparisons(
         self,
         pairs: list[tuple[str, str]] | None = None,

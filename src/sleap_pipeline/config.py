@@ -117,6 +117,15 @@ DEFAULTS: dict = {
     # Step 4 backend: "sleap" (sleap-track) or "diplomat".
     # Both write sleap_predictions/chunk_NNN.predictions.slp, so the rest of
     # the pipeline is unaffected by the choice.
+    # --zone-use: zone and object use across conditions (cross_session.py).
+    "cross_session": {
+        "window_min": 10.0,              # rolling window width, minutes
+        "step_min": 1.0,                 # rolling window step, minutes
+        "min_bout_sec": 0.5,             # shortest run that counts as a bout
+        "interaction_diameters": [1.0, 2.0, 3.0],  # circle widths, x object diameter
+        "reported_diameter": 2.0,        # the one quoted in tables
+        "neutral_zone_names": ["neutral"],  # zones reported apart, not as targets
+    },
     "tracking_backend": "diplomat",
     # Step 4, DIPLOMAT backend. Only read when tracking_backend == "diplomat".
     # DIPLOMAT loads SLEAP-NN checkpoints natively, so it reuses
