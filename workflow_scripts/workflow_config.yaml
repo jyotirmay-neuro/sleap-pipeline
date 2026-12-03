@@ -1,6 +1,7 @@
 # workflow_config.yaml
 # ====================
-# Configuration for workflow scripts (00 to 03).
+# Configuration for workflow scripts 01 to 03 (the notebook and 04 read results,
+# not parameters).
 # Place next to the scripts, in your session_dir, or in cwd.
 #
 # Set up for the 5-node sleap_invert models (c1..c5, head to cercal) and the
@@ -111,12 +112,13 @@ diplomat:
   # ─────────────────────────────────────────────────────────────────────────
   # Predictor settings — the tracking algorithm itself.
   #
-  # TUNED ON THE 3-NODE MODEL, NOT YET ON THIS ONE. The numbers quoted below
-  # come from 11214 with the trial4 head/thorax/cercal models and 6 animals.
-  # They are the best starting point available, but the skeleton prior in
-  # particular behaves differently with five nodes (see skeleton_weight).
-  # diagnostics/skeleton_sweep.py re-tunes it for whatever models are set
-  # above.
+  # Two sources. Sparsification, segmentation and storage were measured on
+  # 11214 with the 3-node trial4 models and 6 animals; the numbers quoted
+  # beside them come from there. The skeleton and occlusion settings
+  # (CreateSkeleton, MITViterbi) were retuned for these 5-node models on the
+  # recording_rl sessions (2026-09-15), after the learned skeleton put a second
+  # track on up to 19% of animal-frames and flipped heads. If the models
+  # change, rerun diagnostics/skeleton_sweep.py on a clip before a long batch.
   # ─────────────────────────────────────────────────────────────────────────
   predictor_settings:
 
@@ -220,17 +222,25 @@ diplomat:
           DEBUG: false
 
       - - CreateSkeleton
-        - # Learns skeletal distance distributions across the whole video.
+        - # Skeletal distance distributions used by the skeleton prior.
           # linked_parts null = use the skeleton stored with the models, which
-          # here is the chain c1-c2, c2-c3, c3-c4, c4-c5. Listing extra pairs
-          # (e.g. [[c1, c5]]) would add non-adjacent constraints; false
-          # disables the pass outright.
+          # here is the chain c1-c2, c2-c3, c3-c4, c4-c5; false disables the
+          # pass outright.
           linked_parts: null
+          # The expected distance (px) for each pair, from the labelled
+          # training frames, instead of distributions learned from this video
+          # (learned ones, at the only weight they tolerated, still left a
+          # second track on up to 19% of animal-frames). The skip links (c1-c3, c2-c4, c3-c5)
+          # and the end-to-end link (c1-c5) stop a body folding back on
+          # itself, which adjacent links alone allow. MODEL-SPECIFIC: these
+          # are c1..c5 at this rig's scale; null learns them from the video.
           part_weights: [[c1, c2, 16.2], [c2, c3, 14.8], [c3, c4, 15.5], [c4, c5, 14.7], [c1, c3, 31.1], [c2, c4, 30.7], [c3, c5, 30.0], [c1, c5, 60.7]]
           bin_size: 2
           bin_offset: 0
           max_amplitude: 1
           min_amplitude: 0.05
+          # Spread allowed around each expected distance, in std-devs: enough
+          # for a bending body, not enough to reach a neighbour.
           std_multiplier: 4.0
           DEBUG: false
 
@@ -242,12 +252,18 @@ diplomat:
           # to 10 changed nothing (1.53 vs 1.50 bodies/frame).
           standard_deviation: auto
           amplitude: 1
+          # A small floor under every transition, so an animal hidden in one
+          # place can be picked up where it reappears instead of being ruled
+          # out. 0 (the old value) made that impossible.
           lowest_value: 1.0e-06
-          # Prior probability of any obscured-state cell.
+          # Prior probability of any obscured-state cell. Parts here are often
+          # genuinely covered (by a neighbour, the dish, a reflection); 1e-8
+          # forced them onto the nearest wrong detection instead.
           obscured_probability: 0.2
           enter_state_probability: 1.0e-12
           enter_state_exit_probability: 0.9999
-          # Max candidate points kept per frame; the strongest survive.
+          # Hidden-position guesses kept per frame; the strongest survive.
+          # Raised from 50 so a covered part keeps enough candidates.
           obscured_survival_max: 200
           gaussian_plateau: null
           square_distances: false
@@ -256,22 +272,21 @@ diplomat:
           occluded_transition_probability: 0.7
 
           # ── Skeleton prior ──
-          # On, at a much lower weight than DIPLOMAT's default of 0.1.
+          # Firm, because the distances it enforces are the labelled ones
+          # (part_weights above), not distributions learned from the video.
           #
-          # Judged on coverage alone the prior looked harmful; judged on pose
-          # shape as well it won in every pair of the factorial. Without it, 25%
-          # of segment lengths were implausible and 11% of bodies folded; at
-          # 0.01 that fell to 3% and 0.3%, and usable coverage (coverage
-          # discounted by implausible frames) was higher too. 0.05 cost too
-          # much coverage. Heavier weights on long videos were catastrophic in
-          # earlier runs, because the whole-video skeleton statistics then
-          # suppress correct candidates.
+          # History: with *learned* distributions the prior was only safe at
+          # 0.01. On 11214 (3-node) that weight cut implausible segment lengths
+          # from 25% to 3% and folded bodies from 11% to 0.3%; heavier weights
+          # were catastrophic on long videos, because whole-video statistics
+          # suppressed correct candidates. On the 5-node models the same 0.01
+          # still put a second track on up to 19% of animal-frames. With fixed
+          # labelled distances that failure mode is gone, and 9.0 holds the
+          # body together (2026-09-15, recording_rl).
           #
-          # 0.01 is the best measured value FOR THE 3-NODE MODEL. With five
-          # nodes the prior sums over four edges instead of two, so the same
-          # weight leans on it harder. Run diagnostics/skeleton_sweep.py on a
-          # clip of your data before a long batch, and compare fragments and
-          # frac_folded between weights.
+          # The weight and part_weights go together: do not use 9.0 with
+          # part_weights null. If the models change, rerun
+          # diagnostics/skeleton_sweep.py and compare fragments and frac_folded.
           include_skeleton: true
           skeleton_weight: 9.0
 

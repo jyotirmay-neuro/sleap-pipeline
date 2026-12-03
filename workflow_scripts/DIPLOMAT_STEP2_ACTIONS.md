@@ -1,7 +1,46 @@
 # DIPLOMAT Step 2 — Actions Log
 
-Working log for DIPLOMAT tracking integration. Scope: `workflow_scripts/` only —
-the main `sleap_pipeline` app is untouched.
+Working log for DIPLOMAT tracking integration. It is a dated log: sections below
+the current status record what was true at the time and are kept for the
+measurements, not as instructions. `README.md` describes how the scripts work
+now.
+
+---
+
+## Current status (2026-12-03)
+
+**Done.** All seven recording_rl sessions were tracked, post-processed and
+analysed with the 5-node `sleap_invert` models and the "settings F" tracking
+configuration now in `workflow_config.yaml` (full_block, the longest, finished
+2026-09-21; cross-session comparison re-run with all seven on 2026-09-23).
+Coverage on full_block was 0.61–0.72, with 18% of frames tracked and 49%
+interpolated, and duplicate-track frames high on A3–A5 — worth raising when the
+results are discussed.
+
+Since the last entry below:
+
+- Placement by agreeing parts, `position_source`, A1..An naming, the analysis
+  notebook's heading/orientation sections, and `04_cross_session.py` landed
+  (2026-09-16 to 09-23).
+- The fast-disk `.dipui` handling was hardened for unattended runs.
+- DIPLOMAT anchors segments on partially detected frames
+  (`partial_fix_frames`), so recordings that never show every animal still
+  track in parallel.
+- **Hand correction is built** (2026-12-03): `03 --stage link` exports the
+  linked tracks for `diplomat tweak`, `--stage expand` applies edits without
+  re-linking. See README → Manual correction.
+- The "Known issue" below (CSV index column) is fixed: 03 detects both layouts.
+- The "PICK UP HERE" list below is superseded: the correction UI is
+  integrated, and the detection-ceiling options were explored in the sweeps
+  that produced settings F.
+
+**Open, not code:**
+- Proofread a few minutes per session to measure identity-swap rates.
+- `peak_slack` speed A/B (script on the box, not run) and profiling the
+  remaining CPU time in inference (sparsify, dense offset transfer).
+- The training labels sit mostly at the arena edges, and the end parts c1/c5
+  are detected least reliably; more labelled frames in the open would help
+  more than further tuning.
 
 ---
 
@@ -300,7 +339,7 @@ third license (BSD-3-Clause) makes it more visible.
 
 ---
 
-## PICK UP HERE (next session)
+## PICK UP HERE (2026-09-03 — superseded, see Current status)
 
 The pipeline is working end to end with good coverage. Two threads remain.
 
@@ -570,7 +609,7 @@ for 1 and 3; `audit_csv.py` gives a comparable score for each run.
 
 ---
 
-## Known issue in our scripts
+## Known issue in our scripts (2026-09-02 — fixed since)
 
 **`03_post_processing.py` will mis-parse DIPLOMAT's CSV.** `parse_diplomat_csv`
 (line 95) reads with `index_col=0`, but `save_diplomat_table` writes
