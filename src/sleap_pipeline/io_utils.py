@@ -97,7 +97,8 @@ def numpy_to_labels(
     skel_nodes = list(skeleton.nodes)
 
     if track_names is None:
-        track_names = [f"animal_{t}" for t in range(n_tracks)]
+        from sleap_pipeline.body import animal_names
+        track_names = animal_names(n_tracks)
     slp_tracks = [sleap_io.Track(name=nm) for nm in track_names]
 
     vf = str(video_path) if video_path else "unknown.mp4"

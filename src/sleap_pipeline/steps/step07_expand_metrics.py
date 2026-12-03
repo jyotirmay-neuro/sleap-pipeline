@@ -27,8 +27,6 @@ import logging
 from pathlib import Path
 from typing import List, Optional
 
-from sleap_pipeline.io_utils import load_slp
-
 # Phase B and C live in the stitch module still, because they are written
 # against its helpers; importing them keeps one implementation rather than a
 # copy that can drift.
@@ -37,7 +35,7 @@ from sleap_pipeline.steps.step05_stitch_merge import (
 )
 
 
-def _load_stitched(output_dir: Path):
+def _load_stitched(output_dir: Path, cfg: Optional[dict] = None):
     """Read Step 5's output back, with the names and skeleton it saved."""
     slp_path = output_dir / "data" / "stitched_shortened_tracks.slp"
     if not slp_path.exists():
@@ -47,15 +45,20 @@ def _load_stitched(output_dir: Path):
 
     from sleap_pipeline.io_utils import load_slp_to_array
 
-    tracks, node_names, track_names = load_slp_to_array(slp_path)
-    labels = load_slp(slp_path)
+    # load_slp_to_array returns the Labels third, not the track names; using it
+    # as names wrote every LabeledFrame out as a track name.
+    n_animals = (cfg or {}).get("tracking", {}).get("max_real_animals", 6)
+    tracks, node_names, labels = load_slp_to_array(slp_path, max_animals=n_animals)
+    if labels.tracks and len(labels.tracks) < tracks.shape[1]:
+        tracks = tracks[:, :len(labels.tracks)]     # loader pads to max_animals
     skeleton = labels.skeletons[0] if labels.skeletons else None
+    track_names = [t.name for t in labels.tracks][:tracks.shape[1]] or None
     return tracks, node_names, skeleton, track_names
 
 
 def run(output_dir: Path, cfg: dict, state=None) -> None:
     """Expand shortened tracks to the original timeline and compute metrics."""
-    shortened_tracks, node_names, skeleton, track_names = _load_stitched(output_dir)
+    shortened_tracks, node_names, skeleton, track_names = _load_stitched(output_dir, cfg)
     logging.info(
         f"Loaded stitched tracks: {shortened_tracks.shape[0]} shortened "
         f"frames, {shortened_tracks.shape[1]} animal(s)")

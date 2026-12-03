@@ -1,8 +1,13 @@
-"""Step 5: Stitch chunks and interpolate gaps, on the shortened timeline.
+"""Step 5: Stitch chunks and link fragments, on the shortened timeline.
 
 Phase A of what used to be a three-phase step. It stitches ``.predictions.slp``
-chunks, harmonises track IDs at boundaries, links fragments globally and
-interpolates short gaps, saving ``data/stitched_shortened_tracks.slp``.
+chunks, harmonises track IDs at boundaries and links fragments globally on
+body positions (:mod:`sleap_pipeline.body`), saving
+``data/stitched_shortened_tracks.slp`` and ``data/track_quality.csv``.
+
+Gaps are left open here. Interpolation is part of the expansion (Step 7), after
+correction, so the correction editor shows only what tracking placed and every
+filled-in position is recorded as such in ``position_source``.
 
 It stops there, on the motion-shortened timeline. Expansion to the original
 timeline and the metric CSVs are Step 7, with manual correction (Step 6) in
@@ -27,6 +32,7 @@ from sleap_pipeline.frame_remap import FrameRemap
 from sleap_pipeline.io_utils import (
     load_slp_to_array, numpy_to_labels, save_slp, save_csvs,
 )
+from sleap_pipeline.body import animal_names
 from sleap_pipeline.stitcher import ChunkMerger, GlobalStitcher, interpolate_gaps
 
 
@@ -81,56 +87,49 @@ def _stitch(output_dir: Path, cfg: dict
     stitched, stitch_stats = stitcher.stitch(merged)
     logging.info(f"  Stitched: {stitched.shape}")
 
+    # What Step 7 will interpolate, counted for the QC report only.
     max_interp = cfg["interpolation"]["max_interp_frames"]
-    tracks, interp_stats = interpolate_gaps(stitched, max_interp)
-    logging.info(f"  Interpolated gaps <= {max_interp} frames")
+    _, interp_stats = interpolate_gaps(stitched, max_interp)
 
-    return tracks, node_names, skeleton, merge_stats, stitch_stats, interp_stats
+    return stitched, node_names, skeleton, merge_stats, stitch_stats, interp_stats
+
+
+def _write_track_quality(tracks: np.ndarray, node_names: List[str], cfg: dict,
+                         output_dir: Path, track_names: List[str]) -> None:
+    """data/track_quality.csv: coverage, duplicates and jumps per animal."""
+    from sleap_pipeline.body import (
+        body_positions, expected_distances, resolve_anchor, track_quality_report)
+    try:
+        expected, source = expected_distances(node_names, cfg, tracks)
+        anchor = resolve_anchor(node_names, cfg)
+        pos, support = body_positions(tracks, node_names, cfg, anchor, expected)
+        fps = _session_fps(output_dir, cfg)
+        report = track_quality_report(pos, support, expected, fps, track_names)
+        path = output_dir / "data" / "track_quality.csv"
+        report.to_csv(path, index=False)
+        logging.info(f"  Body geometry from {source}; quality -> {path.name}")
+    except Exception as exc:
+        logging.warning(f"Track quality report skipped: {exc}")
+
+
+def _session_fps(output_dir: Path, cfg: dict) -> float:
+    acfg = output_dir / "analysis_config.json"
+    if acfg.exists():
+        try:
+            fps = json.loads(acfg.read_text()).get("fps")
+            if fps:
+                return float(fps)
+        except (ValueError, OSError):
+            pass
+    return float(cfg.get("tracking", {}).get("fps_fallback", 25.0))
 
 
 # ── Phase B: Reconstruct + gap-fill ─────────────────────────────────────────
 
 def _gap_fill_tracks(tracks: np.ndarray) -> np.ndarray:
-    """Forward- then backward-fill NaN positions across all tracks/nodes.
-
-    Handles SLEAP non-detections so every frame has a position estimate,
-    producing continuous time-series in metric CSVs and notebook plots.
-
-    Parameters
-    ----------
-    tracks : ndarray, shape (F, T, N, 2)
-
-    Returns
-    -------
-    filled : ndarray, same shape
-    """
-    filled = tracks.copy()
-    F, T, N, _ = filled.shape
-
-    for t in range(T):
-        for n in range(N):
-            x = filled[:, t, n, 0]
-            y = filled[:, t, n, 1]
-
-            # Forward-fill
-            last_x, last_y = np.nan, np.nan
-            for f in range(F):
-                if not np.isnan(x[f]):
-                    last_x, last_y = x[f], y[f]
-                elif not np.isnan(last_x):
-                    filled[f, t, n, 0] = last_x
-                    filled[f, t, n, 1] = last_y
-
-            # Backward-fill leading NaNs
-            last_x, last_y = np.nan, np.nan
-            for f in range(F - 1, -1, -1):
-                if not np.isnan(filled[f, t, n, 0]):
-                    last_x, last_y = filled[f, t, n, 0], filled[f, t, n, 1]
-                elif not np.isnan(last_x):
-                    filled[f, t, n, 0] = last_x
-                    filled[f, t, n, 1] = last_y
-
-    return filled
+    """Hold each part's nearest position through every remaining gap."""
+    from sleap_pipeline.expansion import hold_positions
+    return hold_positions(tracks)
 
 
 def _reconstruct(shortened_tracks: np.ndarray, output_dir: Path,
@@ -138,58 +137,32 @@ def _reconstruct(shortened_tracks: np.ndarray, output_dir: Path,
                  skeleton=None, track_names: Optional[List[str]] = None,
                  video_path: Optional[Path] = None,
                  ) -> np.ndarray:
-    """Map shortened tracks to full-length timeline and gap-fill.
+    """Map shortened tracks to the full-length timeline and fill every gap.
 
-    Returns full_tracks ndarray (F_orig, T, N, 2).
+    Saves ``data/full_length_tracks.slp`` and ``data/position_source.npy``
+    (see :mod:`sleap_pipeline.expansion`). Returns the full tracks
+    ``(F_orig, T, N, 2)``.
     """
+    from sleap_pipeline.expansion import (
+        expand_to_timeline, save_position_source, summarise_sources)
+
+    max_interp = cfg["interpolation"]["max_interp_frames"]
     remap_path = output_dir / "data" / "frame_remap.json"
+    kept, total = None, None
     if not remap_path.exists():
-        logging.warning(
-            "frame_remap.json not found — treating as identity remap.")
-        full_tracks = _gap_fill_tracks(shortened_tracks)
-        _save_full_tracks(full_tracks, node_names, output_dir,
-                          skeleton, track_names, video_path)
-        return full_tracks
+        logging.warning("frame_remap.json not found — treating as identity remap.")
+    else:
+        remap = FrameRemap.load(remap_path)
+        if remap.is_identity:
+            logging.info("Phase B: identity remap — no frame expansion.")
+        else:
+            kept, total = remap.get_kept_frames(), remap.total_original_frames
+            logging.info(f"Phase B: expanding {shortened_tracks.shape[0]} shortened "
+                         f"frames → {total} original frames")
 
-    remap = FrameRemap.load(remap_path)
-
-    if remap.is_identity:
-        logging.info("Phase B: identity remap — skipping frame expansion.")
-        full_tracks = _gap_fill_tracks(shortened_tracks)
-        _save_full_tracks(full_tracks, node_names, output_dir,
-                          skeleton, track_names, video_path)
-        return full_tracks
-
-    total_frames = remap.total_original_frames
-    n_short = shortened_tracks.shape[0]
-    _, n_tracks, n_nodes, n_dims = shortened_tracks.shape
-
-    logging.info(
-        f"Phase B: expanding {n_short} shortened frames → "
-        f"{total_frames} original frames")
-
-    full_tracks = np.full(
-        (total_frames, n_tracks, n_nodes, n_dims),
-        np.nan, dtype=shortened_tracks.dtype)
-
-    kept = remap.get_kept_frames()
-    n_place = min(len(kept), n_short)
-    for i in range(n_place):
-        orig_idx = kept[i]
-        if orig_idx < total_frames:
-            full_tracks[orig_idx] = shortened_tracks[i]
-
-    # Forward-fill removed frames (no-motion frames removed by Step 3)
-    n_filled = 0
-    for f in range(1, total_frames):
-        if np.all(np.isnan(full_tracks[f, :, :, 0])):
-            full_tracks[f] = full_tracks[f - 1]
-            n_filled += 1
-    logging.info(f"  Forward-filled {n_filled} removed frames")
-
-    # Gap-fill SLEAP non-detections (Subproject A)
-    full_tracks = _gap_fill_tracks(full_tracks)
-    logging.info("  Gap-filled SLEAP non-detections")
+    full_tracks, source = expand_to_timeline(shortened_tracks, kept, total, max_interp)
+    save_position_source(output_dir, source)
+    logging.info(f"  Positions: {summarise_sources(source)}")
 
     _save_full_tracks(full_tracks, node_names, output_dir,
                       skeleton, track_names, video_path)
@@ -276,7 +249,7 @@ def _compute_metrics(full_tracks: np.ndarray, node_names: List[str],
 # ── Public entry point ────────────────────────────────────────────────────────
 
 def run(output_dir: Path, cfg: dict, state=None) -> None:
-    """Stitch chunks and interpolate gaps for one video session.
+    """Stitch chunks and link fragments for one video session.
 
     All inputs are discovered from *output_dir*:
     - ``sleap_predictions/*.predictions.slp`` — chunk predictions
@@ -284,7 +257,8 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     - ``data/analysis_config.json``            — zones, FPS, crop region
 
     Outputs written to ``data/``:
-    - ``stitched_shortened_tracks.slp``
+    - ``stitched_shortened_tracks.slp``  (tracks A1..An, gaps left open)
+    - ``track_quality.csv``
     - ``stitch_qc.json``
 
     Expansion to the original timeline and the metric CSVs are Step 7, so that
@@ -294,7 +268,7 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     # Phase A — stitch chunks
     shortened_tracks, node_names, skeleton, merge_stats, stitch_stats, interp_stats = _stitch(output_dir, cfg)
     n_tracks = shortened_tracks.shape[1]
-    track_names = [f"animal_{t}" for t in range(n_tracks)]
+    track_names = animal_names(n_tracks)
 
     # Save shortened result
     video_path = _find_video(output_dir)
@@ -308,6 +282,7 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     slp_short = output_dir / "data" / "stitched_shortened_tracks.slp"
     save_slp(labels_short, slp_short)
     logging.info(f"Phase A complete -> {slp_short.name}")
+    _write_track_quality(shortened_tracks, node_names, cfg, output_dir, track_names)
 
     # Expansion to the original timeline and the metric CSVs are Step 7. They
     # are deliberately not run here: manual correction happens in between, and
@@ -323,7 +298,8 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
             stitch_stats=stitch_stats,
             interp_stats=interp_stats,
             tracks_before_interp=shortened_tracks,
-            tracks_final=shortened_tracks,
+            tracks_final=interpolate_gaps(
+                shortened_tracks, cfg["interpolation"]["max_interp_frames"])[0],
         )
         qc.save(output_dir / "data" / "stitch_qc.json")
         from rich.console import Console
@@ -331,8 +307,8 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     except Exception as exc:
         logging.warning(f"Stitch QC report failed (non-fatal): {exc}", exc_info=True)
 
-    logging.info("Step 5 complete: stitched + interpolated "
-                 "(still on the motion-shortened timeline)")
+    logging.info("Step 5 complete: stitched + linked "
+                 "(still on the motion-shortened timeline; gaps filled in Step 7)")
 
 
 def _find_video(output_dir: Path) -> Optional[Path]:
