@@ -218,6 +218,26 @@ def save_csvs(output_dir: Path, perframe_df, rolling_df, cumulative_df,
             logging.info(f"Saved CSV -> {nm}{suffix}.csv")
 
 
+# Columns whose values are categorical labels, where the literal string
+# "None" is a meaningful sentinel ("in no defined zone") rather than missing
+# data. ``pd.read_csv`` lists "None" among its default NA strings, so a plain
+# read silently turns every one of these into NaN and breaks any downstream
+# ``== "None"`` comparison.
+_LABEL_COLUMNS = ("zone", "from_zone", "to_zone", "starting_zone")
+
+
+def read_metrics_csv(path: Path, **kwargs) -> "pd.DataFrame":
+    """Read a metric CSV, restoring label sentinels lost to NA coercion.
+
+    Always use this instead of ``pd.read_csv`` for pipeline metric CSVs.
+    """
+    df = pd.read_csv(path, **kwargs)
+    for col in _LABEL_COLUMNS:
+        if col in df.columns:
+            df[col] = df[col].astype(object).where(df[col].notna(), "None")
+    return df
+
+
 def load_hdf5_metadata(h5_path: Path) -> dict:
     """Read metadata (attributes + node names) from a saved HDF5 file."""
     out: dict = {}

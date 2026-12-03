@@ -94,6 +94,7 @@ def _experiment_notebook_cells(exp: Experiment) -> List[dict]:
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+from sleap_pipeline.io_utils import read_metrics_csv
 import seaborn as sns
 from pathlib import Path
 
@@ -101,10 +102,10 @@ AGG_DIR = Path(r"{agg_dir}")
 CONDITIONS = {conditions!r}
 
 # Load aggregate data
-metrics = pd.read_csv(AGG_DIR / "metrics_long.csv") if (AGG_DIR / "metrics_long.csv").exists() else pd.DataFrame()
-summary = pd.read_csv(AGG_DIR / "session_summary_all.csv") if (AGG_DIR / "session_summary_all.csv").exists() else pd.DataFrame()
-interanimal = pd.read_csv(AGG_DIR / "interanimal_all.csv") if (AGG_DIR / "interanimal_all.csv").exists() else pd.DataFrame()
-zone_trans = pd.read_csv(AGG_DIR / "zone_transitions_all.csv") if (AGG_DIR / "zone_transitions_all.csv").exists() else pd.DataFrame()
+metrics = read_metrics_csv(AGG_DIR / "metrics_long.csv") if (AGG_DIR / "metrics_long.csv").exists() else pd.DataFrame()
+summary = read_metrics_csv(AGG_DIR / "session_summary_all.csv") if (AGG_DIR / "session_summary_all.csv").exists() else pd.DataFrame()
+interanimal = read_metrics_csv(AGG_DIR / "interanimal_all.csv") if (AGG_DIR / "interanimal_all.csv").exists() else pd.DataFrame()
+zone_trans = read_metrics_csv(AGG_DIR / "zone_transitions_all.csv") if (AGG_DIR / "zone_transitions_all.csv").exists() else pd.DataFrame()
 
 print(f"Videos: {{metrics['video_id'].nunique() if not metrics.empty else 0}}")
 print(f"Conditions: {{list(metrics['condition'].unique()) if not metrics.empty else []}}")
@@ -257,6 +258,7 @@ def _per_video_notebook_cells(exp: Experiment, vid_id: str) -> List[dict]:
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+from sleap_pipeline.io_utils import read_metrics_csv
 from pathlib import Path
 
 try:
@@ -288,11 +290,11 @@ if _HAS_SIO:
         print("No .slp file found in data/ — run Step 5 first.")
 
 # Load metric CSVs
-perframe = pd.read_csv(DATA_DIR / "metrics_perframe.csv") if (DATA_DIR / "metrics_perframe.csv").exists() else pd.DataFrame()
-rolling = pd.read_csv(DATA_DIR / "metrics_rolling.csv") if (DATA_DIR / "metrics_rolling.csv").exists() else pd.DataFrame()
-cumulative = pd.read_csv(DATA_DIR / "metrics_cumulative.csv") if (DATA_DIR / "metrics_cumulative.csv").exists() else pd.DataFrame()
-summary = pd.read_csv(DATA_DIR / "session_summary.csv") if (DATA_DIR / "session_summary.csv").exists() else pd.DataFrame()
-interanimal = pd.read_csv(DATA_DIR / "interanimal_metrics.csv") if (DATA_DIR / "interanimal_metrics.csv").exists() else pd.DataFrame()
+perframe = read_metrics_csv(DATA_DIR / "metrics_perframe.csv") if (DATA_DIR / "metrics_perframe.csv").exists() else pd.DataFrame()
+rolling = read_metrics_csv(DATA_DIR / "metrics_rolling.csv") if (DATA_DIR / "metrics_rolling.csv").exists() else pd.DataFrame()
+cumulative = read_metrics_csv(DATA_DIR / "metrics_cumulative.csv") if (DATA_DIR / "metrics_cumulative.csv").exists() else pd.DataFrame()
+summary = read_metrics_csv(DATA_DIR / "session_summary.csv") if (DATA_DIR / "session_summary.csv").exists() else pd.DataFrame()
+interanimal = read_metrics_csv(DATA_DIR / "interanimal_metrics.csv") if (DATA_DIR / "interanimal_metrics.csv").exists() else pd.DataFrame()
 
 if not perframe.empty and "time_sec" not in perframe.columns and "frame" in perframe.columns:
     perframe["time_sec"] = perframe["frame"] / FPS
