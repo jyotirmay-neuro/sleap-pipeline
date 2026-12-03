@@ -33,8 +33,6 @@ import shutil
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-import cv2
-
 from sleap_pipeline.io_utils import load_diplomat_csv, numpy_to_labels, save_slp
 
 DEFAULT_PREDICTOR = "SegmentedFramePassEngine"
@@ -117,15 +115,8 @@ def _device_kwargs(cfg: dict) -> dict:
 
 
 def _video_fps(video: Path, fallback: float) -> float:
-    try:
-        cap = cv2.VideoCapture(str(video))
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        cap.release()
-        if 1.0 < fps < 1000.0:
-            return fps
-    except Exception:
-        pass
-    return fallback
+    from sleap_pipeline.utils import probe_fps
+    return probe_fps(video, fallback)
 
 
 def _collect_outputs(chunk: Path, csv_dest: Path) -> Optional[Path]:

@@ -109,6 +109,27 @@ def count_video_frames(path: Path) -> int:
     return max(n, 0)
 
 
+def pick_frame_rate(rates: dict, name: str = "") -> Optional[float]:
+    """Choose between ffprobe's ``r_frame_rate`` and ``avg_frame_rate``.
+
+    ``r_frame_rate`` is the nominal rate and normally right, but a stream-copy
+    concat can leave a timebase artefact there: one merge of 20 fps chunks read
+    r_frame_rate 59.94 while avg_frame_rate (frames over duration) read 19.97,
+    which would have tripled every velocity. When the two differ by more than
+    5 %, the average is used.
+    """
+    nominal, measured = rates.get("r_frame_rate"), rates.get("avg_frame_rate")
+    if nominal and measured and abs(nominal - measured) > 0.05 * measured:
+        logging.warning(f"FPS: r_frame_rate {nominal:.4f} disagrees with "
+                        f"avg_frame_rate {measured:.4f}; using the average  [{name}]")
+        return measured
+    for key in ("r_frame_rate", "avg_frame_rate"):
+        if rates.get(key):
+            logging.debug(f"FPS (ffprobe {key}): {rates[key]:.4f}  [{name}]")
+            return rates[key]
+    return None
+
+
 def probe_fps(video_path: Path, fallback: float = 30.0) -> float:
     """Return the true recorded FPS of *video_path*.
 
@@ -126,6 +147,7 @@ def probe_fps(video_path: Path, fallback: float = 30.0) -> float:
                 capture_output=True, text=True, timeout=15)
             if result.returncode == 0:
                 streams = _json.loads(result.stdout).get("streams", [{}])
+                rates = {}
                 for key in ("r_frame_rate", "avg_frame_rate"):
                     raw = (streams[0].get(key, "") if streams else "")
                     if "/" in raw:
@@ -133,9 +155,10 @@ def probe_fps(video_path: Path, fallback: float = 30.0) -> float:
                         if int(den) != 0:
                             fps = float(num) / float(den)
                             if 1.0 < fps < 1000.0:
-                                logging.debug(
-                                    f"FPS (ffprobe {key}): {fps:.4f}  [{Path(video_path).name}]")
-                                return fps
+                                rates[key] = fps
+                fps = pick_frame_rate(rates, Path(video_path).name)
+                if fps is not None:
+                    return fps
         except Exception as exc:
             logging.debug(f"ffprobe failed ({exc}), falling back to cv2")
     try:
