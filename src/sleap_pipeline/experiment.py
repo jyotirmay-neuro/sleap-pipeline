@@ -189,6 +189,32 @@ class Experiment:
         return list(self._data.get("conditions", []))
 
     @property
+    def analysis_comparison_pairs(self) -> list:
+        return list(self._data.get("analysis", {}).get("comparison_pairs", []))
+
+    @property
+    def analysis_stat_test(self) -> str:
+        return self._data.get("analysis", {}).get("stat_test", "mann_whitney")
+
+    @property
+    def analysis_alpha(self) -> float:
+        return float(self._data.get("analysis", {}).get("alpha", 0.05))
+
+    @property
+    def analysis_effect_size(self) -> str:
+        return self._data.get("analysis", {}).get("effect_size", "cohens_d")
+
+    @property
+    def analysis_mc_correction(self) -> str:
+        return self._data.get("analysis", {}).get(
+            "multiple_comparison_correction", "bonferroni")
+
+    @property
+    def expected_n_animals(self) -> dict:
+        return dict(self._data.get("expected", {}).get(
+            "n_animals_per_condition", {}))
+
+    @property
     def expected_fps(self) -> Optional[float]:
         return self._data.get("expected", {}).get("fps")
 
@@ -333,6 +359,28 @@ class Experiment:
             conditions.append(name)
             self._save()
             logger.info(f"Added condition: {name}")
+
+    def set_analysis_config(
+        self,
+        comparison_pairs: list | None = None,
+        stat_test: str | None = None,
+        alpha: float | None = None,
+        effect_size: str | None = None,
+        multiple_comparison_correction: str | None = None,
+    ) -> None:
+        """Update the analysis section of experiment.yaml."""
+        current = self._data.setdefault("analysis", {})
+        if comparison_pairs is not None:
+            current["comparison_pairs"] = comparison_pairs
+        if stat_test is not None:
+            current["stat_test"] = stat_test
+        if alpha is not None:
+            current["alpha"] = float(alpha)
+        if effect_size is not None:
+            current["effect_size"] = effect_size
+        if multiple_comparison_correction is not None:
+            current["multiple_comparison_correction"] = multiple_comparison_correction
+        self._save()
 
     # ── Aggregate staleness ──────────────────────────────────────────────────
 

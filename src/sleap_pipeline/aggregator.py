@@ -8,6 +8,7 @@ Usage::
 
     from sleap_pipeline.aggregator import Aggregator
     from sleap_pipeline.experiment import Experiment
+from sleap_pipeline.io_utils import read_metrics_csv
 
     exp = Experiment.load(Path("/data/my_exp"))
     agg = Aggregator(exp)
@@ -21,6 +22,7 @@ from typing import List, Optional
 import pandas as pd
 
 from sleap_pipeline.experiment import Experiment
+from sleap_pipeline.io_utils import read_metrics_csv
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +115,7 @@ class Aggregator:
                 if not p.exists():
                     return None
                 try:
-                    df = pd.read_csv(p)
+                    df = read_metrics_csv(p)
                 except Exception as exc:
                     logger.warning(f"Cannot read {p}: {exc}")
                     return None
@@ -169,6 +171,16 @@ class Aggregator:
         self.exp.mark_aggregate_built(included_ids)
         logger.info(
             f"Aggregate built: {len(included_ids)} videos → {self.agg_dir}")
+
+        # Auto-run stats report if analysis config is present
+        if self.exp.analysis_comparison_pairs:
+            try:
+                from sleap_pipeline.experiment_analyzer import ExperimentAnalyzer
+                analyzer = ExperimentAnalyzer(self.exp)
+                json_p, csv_p = analyzer.export_stats_report()
+                logger.info(f"  → Stats report: {json_p.name}")
+            except Exception as exc:
+                logger.warning(f"Stats report failed (non-fatal): {exc}")
 
     def is_stale(self) -> bool:
         return self.exp.aggregate_is_stale()
