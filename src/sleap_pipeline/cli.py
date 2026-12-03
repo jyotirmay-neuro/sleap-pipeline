@@ -992,11 +992,10 @@ def _step04(ctx: _PipelineContext, state: PipelineState, **kw):
 
 
 def _step05(ctx: _PipelineContext, state: PipelineState, **kw):
-    """Stitch + reconstruct + metrics (self-contained)."""
+    """Stitch chunks and link fragments (expansion and metrics are Step 7)."""
     from sleap_pipeline.steps import step05_stitch_merge
     step05_stitch_merge.run(ctx.output_dir, ctx.cfg, state=state)
-    return ["stitched_shortened_tracks.slp", "full_length_tracks.slp",
-            "metrics_*.csv"]
+    return ["stitched_shortened_tracks.slp", "track_quality.csv"]
 
 
 def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
@@ -1010,11 +1009,10 @@ def _step08(ctx: _PipelineContext, state: PipelineState, **kw):
 
 
 def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
-    """Interactive track correction in DIPLOMAT's editor.
+    """Interactive track correction in DIPLOMAT's editors.
 
-    Opens the tracking run's .dipui state, so corrections can be re-tracked
-    rather than hand-fixed frame by frame. Requires Step 4 to have run with
-    the DIPLOMAT backend.
+    ``diplomat.correction_mode: tweak`` (default) edits Step 5's linked
+    tracks; ``interact`` edits the raw .dipui and needs Step 5 again.
     """
     from sleap_pipeline.steps import step06_correction
 
@@ -1024,8 +1022,7 @@ def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
     )
 
     if changes_made:
-        # Corrected poses were written back to the chunk predictions, so
-        # everything derived from them is stale.
+        # Everything derived from the corrected tracks is stale.
         ctx.shortened_tracks = None
         ctx.full_tracks = None
         # Mark it stale in the state file, not just in this process. Without
@@ -1034,43 +1031,54 @@ def _step06(ctx: _PipelineContext, state: PipelineState, **kw):
         # metric CSVs on disk no longer match the corrected tracks -- and
         # nothing downstream would stop you analysing them.
         state.invalidate_downstream(6)
-        _prompt_regenerate_post_edit(ctx, state)
+        mode = str((ctx.cfg.get("diplomat", {}) or {}).get("correction_mode", "tweak"))
+        _prompt_regenerate_post_edit(ctx, state, relink=(mode == "interact"))
 
-    return [f"corrected {len(updated)} chunk(s)" if changes_made
+    return [f"corrected {len(updated)} file(s)" if changes_made
             else "no changes"]
 
 
-def _prompt_regenerate_post_edit(ctx: _PipelineContext, state: PipelineState):
-    """Ask whether to re-run Step 5 (stitch+reconstruct+metrics) after edits."""
+def _prompt_regenerate_post_edit(ctx: _PipelineContext, state: PipelineState,
+                                 relink: bool = False):
+    """Ask whether to regenerate what the corrected tracks feed.
+
+    tweak edits the linked tracks, so only Step 7 (expand + metrics) re-runs;
+    re-linking them in Step 5 could undo the edit. interact edits the raw
+    predictions, which Step 5 must link first.
+    """
     from sleap_pipeline.terminal_ui import console
     from rich.panel import Panel
+    steps = [5, 7] if relink else [7]
+    label = " + ".join(f"Step {n}" for n in steps)
     console.print()
     console.print(Panel(
         "[bold yellow]Tracks were modified during correction.[/bold yellow]\n"
-        "Step 5 outputs (full-length tracks, metric CSVs) are now stale.\n\n"
+        "Full-length tracks and metric CSVs are now stale.\n\n"
         "[bold]Options:[/bold]\n"
-        "  [green]y[/green] Regenerate now  (re-runs Step 5 with corrected tracks)\n"
-        "  [dim]n[/dim] Skip for now    (regenerate later with --step 5 --force)",
-        title="Track Correction — Post-Edit", border_style="yellow", width=70))
+        f"  [green]y[/green] Regenerate now  (re-runs {label})\n"
+        f"  [dim]n[/dim] Skip for now    (later: --from-step {steps[0]} --to-step 7 --force)",
+        title="Track Correction — Post-Edit", border_style="yellow", width=74))
 
     try:
-        answer = input("\nRegenerate Step 5 now? [y/N]: ").strip().lower()
+        answer = input(f"\nRun {label} now? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = "n"
 
     if answer in ("y", "yes"):
-        logging.info("Regenerating Step 5 post-edit...")
+        logging.info(f"Regenerating {label} post-edit...")
         try:
-            from sleap_pipeline.steps import step05_stitch_merge
-            step05_stitch_merge.run(ctx.output_dir, ctx.cfg, state=state)
-            console.print("\n[green]Step 5 post-edit complete.[/green]")
+            from sleap_pipeline.steps import step05_stitch_merge, step07_expand_metrics
+            if relink:
+                step05_stitch_merge.run(ctx.output_dir, ctx.cfg, state=state)
+            step07_expand_metrics.run(ctx.output_dir, ctx.cfg, state=state)
+            console.print(f"\n[green]{label} post-edit complete.[/green]")
         except Exception as exc:
             logging.error(f"Post-edit regeneration failed: {exc}")
             console.print(f"\n[red]Regeneration failed: {exc}[/red]")
     else:
         logging.info("Skipping post-edit regeneration (user deferred).")
-        console.print(
-            "\n[dim]Skipped. Regenerate later with --step 5 --force[/dim]")
+        console.print(f"\n[dim]Skipped. Regenerate later with --from-step "
+                      f"{steps[0]} --to-step 7 --force[/dim]")
 
 
 # Register step functions

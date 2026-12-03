@@ -1,10 +1,20 @@
-"""Step 6: interactive track correction in DIPLOMAT's editor.
+"""Step 6: interactive track correction in DIPLOMAT's editors.
 
-Replaces the former napari correction window. DIPLOMAT's editor is used instead
-because it can **re-run tracking on a corrected fragment** — fix an identity
-swap and the Viterbi passes re-solve the frames around it, rather than leaving
-you to hand-correct every subsequent frame. It also brings point editing,
-identity swapping, per-frame confidence display and undo/redo.
+Two modes, set by ``diplomat.correction_mode``:
+
+``tweak`` (default)
+    Step 5's *linked* tracks (A1..An) are exported to ``correction/`` and
+    opened in ``diplomat tweak``, the light editor. Edits are taken back as
+    they are and written over ``data/stitched_shortened_tracks.slp`` (the
+    original kept as ``.uncorrected.slp``); Step 7 then expands them. Nothing
+    is re-linked, so a fixed swap stays fixed and animals keep their numbers.
+    Works for either tracking backend; see :mod:`sleap_pipeline.correction`.
+
+``interact``
+    The raw tracking state (``.dipui``) opens in the full editor, which can
+    **re-run tracking on a corrected fragment**. The corrected poses replace
+    the chunk predictions and Step 5 must re-link them, which can reorder
+    identities again. Requirements below apply to this mode only.
 
 Extensions added for this pipeline live in the vendored copy:
 ``diplomat/wx_gui/breakpoint_list.py`` adds a ranked, filterable worklist of
@@ -180,7 +190,97 @@ def _align_state_to_stitched_identities(state: Path, csv: Optional[Path],
 
 
 def run(output_dir: Path, cfg: dict) -> Tuple[bool, List[Path]]:
-    """Open DIPLOMAT's correction editor for this session.
+    """Correct this session's tracks; see the module docstring for the modes.
+
+    Returns whether anything changed and the files rewritten.
+    """
+    mode = str((cfg.get("diplomat", {}) or {}).get("correction_mode", "tweak")).lower()
+    if mode == "interact":
+        return _run_interact(output_dir, cfg)
+    if mode != "tweak":
+        raise ValueError(f"diplomat.correction_mode must be tweak or interact, got {mode!r}")
+    return _run_tweak(output_dir, cfg)
+
+
+def _run_tweak(output_dir: Path, cfg: dict) -> Tuple[bool, List[Path]]:
+    """Edit the linked tracks in ``diplomat tweak`` and take the edits back."""
+    from sleap_pipeline import correction as corr
+    from sleap_pipeline.steps.step07_expand_metrics import _load_stitched
+
+    stitched, node_names, skeleton, track_names = _load_stitched(output_dir, cfg)
+    track_names = track_names or [f"A{t + 1}" for t in range(stitched.shape[1])]
+    slp_path = output_dir / "data" / "stitched_shortened_tracks.slp"
+    videos = _chunk_videos(output_dir)
+
+    found = corr.read_corrections(output_dir, node_names)
+    if found is not None and not corr.same_tracks(found["baseline"], stitched).all() \
+            and not corr.same_tracks(found["tracks"], stitched).all():
+        # Neither the export nor its edits match the tracks any more: Step 5
+        # re-linked since. The edits belong to tracks that no longer exist.
+        corr.set_aside(output_dir, "Step 5 re-linked since this export")
+        found = None
+    if found is None:
+        corr.export_for_correction(
+            output_dir, stitched, node_names,
+            corr.chunk_frame_counts(output_dir, stitched.shape[0]), videos)
+
+    csvs = corr.correction_files(corr.correction_dir(output_dir))
+    if len(videos) < len(csvs):
+        raise RuntimeError(
+            f"{len(csvs)} correction file(s) but {len(videos)} motion-shortened "
+            f"video(s) in {output_dir / 'videos'}; tweak needs the video beside each.")
+
+    _require_ui()
+    from sleap_pipeline.diplomat_backend import _require_diplomat
+    diplomat = _require_diplomat()
+    logging.info(f"Opening diplomat tweak for {len(csvs)} file(s). Body<k> is "
+                 f"animal A<k>. Save, then close the window to continue.")
+    diplomat.tweak(videos=[str(v) for v in videos[:len(csvs)]],
+                   csvs=[str(c) for c in csvs])
+
+    return apply_tweaks(output_dir, cfg, stitched, node_names, skeleton, track_names)
+
+
+def apply_tweaks(output_dir: Path, cfg: dict, stitched, node_names, skeleton,
+                 track_names) -> Tuple[bool, List[Path]]:
+    """Write correction/ edits over the stitched tracks, if they change them."""
+    from sleap_pipeline import correction as corr
+    from sleap_pipeline.steps.step05_stitch_merge import _find_video
+
+    found = corr.read_corrections(output_dir, node_names)
+    if found is None or not found["edited"]:
+        logging.info("No edits in correction/.")
+        return False, []
+    corrected = found["tracks"]
+    if corr.same_tracks(corrected, stitched).all():
+        logging.info("Edits already applied.")
+        return False, []
+
+    slp_path = output_dir / "data" / "stitched_shortened_tracks.slp"
+    backup = slp_path.with_name("stitched_shortened_tracks.uncorrected.slp")
+    if slp_path.exists() and not backup.exists():
+        shutil.copy2(slp_path, backup)
+        logging.info(f"  kept {backup.name}")
+    labels = numpy_to_labels(
+        corrected.astype(stitched.dtype), node_names,
+        video_path=_find_video(output_dir), track_names=track_names,
+        skeleton=skeleton,
+        provenance={"pipeline_step": "step06_correction", "corrected": True})
+    save_slp(labels, slp_path)
+
+    table = corr.edits_table(found["baseline"], corrected, node_names, track_names)
+    table.to_csv(corr.correction_dir(output_dir) / "applied.csv", index=False)
+    changed = table[table["frames_changed"] > 0]
+    for row in changed.itertuples():
+        logging.info(f"  {row.animal}/{row.part}: {row.frames_changed} frame(s) "
+                     f"(moved {row.moved}, added {row.added}, removed {row.removed})")
+    logging.info("Corrections applied to the linked tracks. Run Step 7 to expand "
+                 "them and recompute metrics (Step 5 must not re-link them).")
+    return True, [slp_path]
+
+
+def _run_interact(output_dir: Path, cfg: dict) -> Tuple[bool, List[Path]]:
+    """Open DIPLOMAT's full correction editor on the raw tracking state.
 
     Parameters
     ----------
@@ -216,7 +316,7 @@ def run(output_dir: Path, cfg: dict) -> Tuple[bool, List[Path]]:
     # baked into it point nowhere here.
     videos = _chunk_videos(output_dir)
     align = bool((cfg.get("diplomat", {}) or {}).get(
-        "apply_stitch_identities", True))
+        "apply_stitch_identities", False))
     for i, state in enumerate(states):
         csv_path = _csv_for_state(state)
         _localise_state(

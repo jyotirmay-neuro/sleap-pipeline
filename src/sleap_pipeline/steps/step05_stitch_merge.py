@@ -267,6 +267,11 @@ def run(output_dir: Path, cfg: dict, state=None) -> None:
     """
     # Phase A — stitch chunks
     shortened_tracks, node_names, skeleton, merge_stats, stitch_stats, interp_stats = _stitch(output_dir, cfg)
+
+    # Hand edits were made on the tracks about to be replaced; keep them aside
+    # (correction.<timestamp>/) rather than leave them pointing at nothing.
+    from sleap_pipeline.correction import guard_relink
+    guard_relink(output_dir, node_names)
     n_tracks = shortened_tracks.shape[1]
     track_names = animal_names(n_tracks)
 

@@ -240,16 +240,20 @@ diplomat:
   # Half-window in heatmap cells for sub-cell peak refinement. 0 or 1 disables.
   refinement_kernel_size: 5
 
-  # Replay Step 5's fragment-linking onto the .dipui before the correction
-  # editor opens, so the animal labelled "Body 3" there is the same one the
-  # metrics call Body 3. Without this a reviewer corrects raw per-chunk
-  # identities that no downstream file uses. Only the identity assignment is
-  # replayed -- it is a per-frame permutation of body slots, so it is exact.
-  # The likelihood cutoff and interpolation are deliberately not replayed: the
-  # editor should still show occluded points (seeing why a gap exists is the
-  # main clue about what to fix), and interpolated points have no probability
-  # data to re-solve, so they are recomputed after correction instead.
-  apply_stitch_identities: true
+  # correction_mode: interact only. Replay Step 5's fragment linking onto the
+  # .dipui before the editor opens, so "Body 3" there is the animal the metrics
+  # call A3. Off by default: the replay was not stable across re-runs, and the
+  # tweak mode below edits the linked tracks directly instead.
+  apply_stitch_identities: false
+
+  # Step 6 editor.
+  #   tweak    (default) Step 5's linked tracks A1..An open in `diplomat tweak`;
+  #            edits are kept as they are, Step 7 expands them, nothing is
+  #            re-linked, so a fixed swap stays fixed. Works for both backends.
+  #   interact the raw .dipui opens in the full editor, which can re-track a
+  #            corrected fragment; Step 5 must then re-link, which can reorder
+  #            identities again (apply_stitch_identities above is for this mode).
+  correction_mode: tweak
 
   # Fast disk (SSD/NVMe) for the .dipui while a chunk tracks. Disk-backed
   # storage rewrites its bookkeeping constantly: a 4.5 GB state cost 1.5 TB of

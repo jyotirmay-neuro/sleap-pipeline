@@ -131,9 +131,13 @@ DEFAULTS: dict = {
         # Frontend (detection) settings.
         "peak_threshold": 0.1,
         "peak_slack": 1.0,
-        # Replay Step 5's fragment linking onto the .dipui so the
-        # correction editor shows the identities the metrics use.
-        "apply_stitch_identities": True,
+        # Step 6: "tweak" edits Step 5's linked tracks in the light editor and
+        # keeps them as they are; "interact" edits the raw .dipui and needs
+        # Step 5 to re-link afterwards.
+        "correction_mode": "tweak",
+        # interact only: replay Step 5's linking onto the .dipui first. Off by
+        # default: the replay was not stable across re-runs.
+        "apply_stitch_identities": False,
         "refinement_kernel_size": 5,
         # Fast disk for the .dipui while a chunk tracks (moved beside the
         # predictions afterwards). null = write it beside the video.
