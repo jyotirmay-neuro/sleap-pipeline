@@ -7,23 +7,157 @@
 #   Golani et al (2021) Current Biology — coordinated movement in pairs
 #   Welch (1967) IEEE Transactions on Audio — Welch power spectral density (scipy.signal.coherence)
 
-"""
-Behavioral synchrony between two animals.
+"""Dyadic Behavioral Synchrony — callable analysis API + notebook block.
 
-Method 1 — Pearson r of smoothed speed:
-  r > 0.5  → strong synchrony (move/rest together)
-  r ≈ 0    → independent
-  r < 0    → anti-synchrony (one rests when other moves)
+Callable API::
 
-Method 2 — Wavelet / spectral coherence (scipy.signal.coherence):
-  Identifies which temporal frequency bands are most synchronized.
-  High coherence at low frequencies → synchronized exploration bouts.
-  High coherence at high frequencies → synchronized fine movements.
+    from sleap_pipeline.reference.dyadic_synchrony import (
+        compute_dyadic_synchrony, plot_dyadic_synchrony
+    )
+
+    result = compute_dyadic_synchrony(perframe_df=perframe, fps=fps)
+    fig = plot_dyadic_synchrony(result)
 """
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+
+
+def compute_dyadic_synchrony(
+    perframe_df: pd.DataFrame,
+    fps: float = 25.0,
+    smooth_sec: float = 2.0,
+    max_lag_sec: float = 5.0,
+    accustomisation_sec: float = 0.0,
+    movement_ds=None,
+) -> dict:
+    """Pearson cross-correlation of smoothed velocity between animal pairs.
+
+    Returns dict keyed by dyad string "tid_a-tid_b", plus "summary" key.
+
+    Metrics per dyad:
+      velocity_cross_correlation : global Pearson r of smoothed velocity
+      lag_at_max_s : lag (seconds) at peak cross-correlation
+      synchrony_index : max cross-correlation value within max_lag_sec window
+    """
+    from scipy.ndimage import uniform_filter1d
+    from scipy.stats import pearsonr
+
+    accu_frames = int(accustomisation_sec * fps)
+    df = perframe_df[perframe_df["frame"] >= accu_frames].copy()
+
+    track_ids = sorted(df["track_id"].unique())
+    if len(track_ids) < 2:
+        return {"summary": {"velocity_cross_correlation": float("nan"),
+                             "lag_at_max_s": float("nan"),
+                             "synchrony_index": float("nan")}}
+
+    # Build smoothed velocity per track
+    smooth_frames = max(1, int(smooth_sec * fps))
+    speeds = {}
+    for tid in track_ids:
+        sub = df[df["track_id"] == tid].sort_values("frame")
+        if "velocity_px_s" in sub.columns:
+            v = sub["velocity_px_s"].values.astype(float)
+        elif "x" in sub.columns:
+            x = sub["x"].values.astype(float)
+            y = sub["y"].values.astype(float)
+            v = np.concatenate([[0], np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2) * fps])
+        else:
+            continue
+        speeds[int(tid)] = uniform_filter1d(v, size=smooth_frames)
+
+    pairs = [(track_ids[i], track_ids[j])
+             for i in range(len(track_ids))
+             for j in range(i + 1, len(track_ids))]
+
+    results = {}
+    max_lag_f = int(max_lag_sec * fps)
+
+    for a, b in pairs:
+        if int(a) not in speeds or int(b) not in speeds:
+            continue
+        sa = speeds[int(a)]
+        sb = speeds[int(b)]
+        min_len = min(len(sa), len(sb))
+        sa, sb = sa[:min_len], sb[:min_len]
+        if min_len < 10:
+            continue
+
+        r, _ = pearsonr(sa, sb)
+
+        # Lagged cross-correlation within max_lag window
+        sa_n = (sa - sa.mean()) / (sa.std() + 1e-12)
+        sb_n = (sb - sb.mean()) / (sb.std() + 1e-12)
+        from scipy.signal import correlate
+        xc_full = correlate(sa_n, sb_n, mode="full") / min_len
+        n_half = min_len - 1
+        lags = np.arange(-n_half, n_half + 1)
+        mask = np.abs(lags) <= max_lag_f
+        xc = xc_full[mask]
+        lags_m = lags[mask]
+        peak_idx = int(np.argmax(xc))
+        lag_at_max_s = float(lags_m[peak_idx]) / fps
+        synchrony_index = float(xc[peak_idx])
+
+        key = f"{int(a)}-{int(b)}"
+        results[key] = {
+            "track_a": int(a),
+            "track_b": int(b),
+            "velocity_cross_correlation": float(r),
+            "lag_at_max_s": lag_at_max_s,
+            "synchrony_index": synchrony_index,
+        }
+
+    if results:
+        num_keys = ["velocity_cross_correlation", "lag_at_max_s", "synchrony_index"]
+        results["summary"] = {
+            k: float(np.nanmean([v[k] for v in results.values()
+                                  if isinstance(v, dict) and k in v]))
+            for k in num_keys
+        }
+    else:
+        results["summary"] = {}
+
+    return results
+
+
+def plot_dyadic_synchrony(
+    result: dict,
+    figsize: tuple = (10, 4),
+) -> plt.Figure:
+    """Bar charts for synchrony metrics per dyad."""
+    dyad_keys = [k for k in result if k != "summary" and isinstance(result[k], dict)]
+    if not dyad_keys:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, "No dyad data", ha="center")
+        return fig
+
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+    names = dyad_keys
+
+    for ax, metric, label in [
+        (axes[0], "velocity_cross_correlation", "Velocity cross-correlation (r)"),
+        (axes[1], "synchrony_index", "Synchrony index (max xcorr)"),
+    ]:
+        vals = [result[k].get(metric, float("nan")) for k in dyad_keys]
+        ax.bar(names, vals, color=[f"C{i}" for i in range(len(dyad_keys))])
+        ax.set_title(label, fontsize=9)
+        ax.axhline(0, color="k", lw=0.5)
+        ax.tick_params(axis="x", labelsize=7)
+
+    fig.tight_layout()
+    return fig
+
+
+# ── NOTEBOOK BLOCK ────────────────────────────────────────────────────────────
+# The code below uses injected notebook variables: tracks, node_names, FPS, track_names
+
+import numpy as np  # noqa: F811
+import pandas as pd  # noqa: F811
+import matplotlib.pyplot as plt  # noqa: F811
 from scipy.stats import pearsonr
 from scipy.signal import coherence
 from scipy.ndimage import uniform_filter1d
@@ -46,7 +180,14 @@ def _smooth_speed(tracks, node_names, t, fps, keypoint=KEYPOINT, smooth_sec=SMOO
     w = max(1, int(smooth_sec * fps))
     return uniform_filter1d(speed, size=w)
 
-if tracks is not None:
+# ── NOTEBOOK BLOCK ───────────────────────────────────────────────────────────
+# The body below runs only when this file is injected into a generated
+# notebook, where the managed setup cell has already defined `tracks` (and friends).
+# The globals() guard keeps the module importable as a plain API
+# (`from sleap_pipeline.reference.dyadic_synchrony import ...`) — without it, import
+# raises NameError and every callable in this file becomes unreachable.
+_IN_NOTEBOOK = "tracks" in globals()
+if _IN_NOTEBOOK and tracks is not None:
     n_tracks = tracks.shape[1]
     if n_tracks < 2:
         print("Requires ≥2 animals.")
@@ -128,5 +269,5 @@ if tracks is not None:
         print("\nSynchrony summary:")
         print(df_sync.to_string())
         print("\nPearson r > 0.5 → strong synchrony. Peak coherence freq identifies dominant synchrony timescale.")
-else:
+elif _IN_NOTEBOOK:
     print("tracks is None.")

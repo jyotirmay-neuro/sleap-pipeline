@@ -8,24 +8,150 @@
 #   Vorhees & Williams (2006) Nature Protocols 1:848-858 — MWM methodology
 #   Corrected Integrated Path Length: Maei et al (2009) Frontiers in Integrative Neuroscience 3:4
 
-"""
-Morris Water Maze analysis.
+"""Morris Water Maze — callable analysis API + notebook block.
 
-Requires in Step 1 ROI selection:
-  - zone named "platform" (or matching PLATFORM_ZONE) at the hidden platform location
-  - (optional) zones named by quadrant: "target_quadrant", "opposite_quadrant", etc.
+Callable API::
 
-Key metrics:
-  cumulative_proximity: Gallagher (1993) measure — sum of distances to platform over trial.
-    Lower = better learning (closer to platform more often).
-  CIPL (Corrected Integrated Path Length): actual path / straight-line distance.
-    Lower = more efficient path (1.0 = perfect beeline).
-  escape_latency: time until animal enters platform zone.
+    from sleap_pipeline.reference.morris_water_maze import compute_mwm, plot_mwm
+
+    result = compute_mwm(perframe_df=perframe, fps=fps)
+    fig = plot_mwm(result, track_names=track_names)
 """
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+
+
+def compute_mwm(
+    perframe_df: pd.DataFrame,
+    fps: float = 25.0,
+    platform_zone: str = "platform",
+    target_quadrant_zone: str = "target_quadrant",
+    platform_cx: float | None = None,
+    platform_cy: float | None = None,
+    accustomisation_sec: float = 0.0,
+    movement_ds=None,
+) -> dict:
+    """Morris Water Maze metrics: escape latency, cumulative proximity, CIPL.
+
+    Parameters
+    ----------
+    perframe_df : DataFrame with frame, time_sec, track_id, x/y, velocity_px_s, zone.
+    fps : frames per second.
+    platform_zone : zone name for the hidden platform.
+    target_quadrant_zone : zone name for the target quadrant (probe trial).
+    platform_cx, platform_cy : platform centroid (px). If None, inferred from
+        mean position when animal is in platform_zone.
+    accustomisation_sec : seconds to exclude from start.
+    movement_ds : optional xr.Dataset (unused, for API compatibility).
+    """
+    accu_frames = int(accustomisation_sec * fps)
+    df = perframe_df[perframe_df["frame"] >= accu_frames].copy()
+
+    results = {}
+    for tid in df["track_id"].unique():
+        sub = df[df["track_id"] == tid].sort_values("frame")
+        n = len(sub)
+        if n == 0:
+            continue
+
+        session_dur = float(sub["time_sec"].max() - sub["time_sec"].min()) if n > 1 else float("nan")
+
+        # Escape latency
+        escape_latency_s = session_dur
+        if "zone" in sub.columns:
+            in_platform = sub["zone"] == platform_zone
+            plat_times = sub.loc[in_platform, "time_sec"]
+            if len(plat_times):
+                escape_latency_s = float(plat_times.iloc[0])
+
+        # Cumulative proximity and CIPL
+        cum_prox = path_eff = float("nan")
+        pcx, pcy = platform_cx, platform_cy
+
+        # Infer platform centroid from zone if not provided
+        if pcx is None and "zone" in sub.columns and "x" in sub.columns:
+            plat_sub = sub[sub["zone"] == platform_zone]
+            if len(plat_sub) > 0:
+                pcx = float(plat_sub["x"].mean())
+                pcy = float(plat_sub["y"].mean())
+
+        if pcx is not None and "x" in sub.columns:
+            pos_x = sub["x"].values
+            pos_y = sub["y"].values
+            valid = ~np.isnan(pos_x)
+            if valid.sum() > 5:
+                dist_to_plat = np.sqrt((pos_x[valid] - pcx) ** 2 + (pos_y[valid] - pcy) ** 2)
+                cum_prox = float(np.sum(dist_to_plat)) / fps
+                start_dist = np.sqrt((pos_x[valid][0] - pcx) ** 2 + (pos_y[valid][0] - pcy) ** 2)
+                path_len = float(np.sum(np.sqrt(
+                    np.diff(pos_x[valid]) ** 2 + np.diff(pos_y[valid]) ** 2)))
+                path_eff = path_len / max(start_dist, 1.0)
+
+        # Target quadrant time
+        tq_pct = float("nan")
+        if "zone" in sub.columns:
+            in_tq = sub["zone"] == target_quadrant_zone
+            tq_pct = 100.0 * float(in_tq.sum()) / max(n, 1)
+
+        mean_swim_speed = float(sub["velocity_px_s"].mean()) if "velocity_px_s" in sub.columns else float("nan")
+
+        results[int(tid)] = {
+            "escape_latency_s": escape_latency_s,
+            "cumulative_proximity_px_s": cum_prox,
+            "CIPL": path_eff,
+            "target_quadrant_pct": tq_pct,
+            "mean_swim_speed_px_s": mean_swim_speed,
+        }
+
+    if results:
+        keys = list(next(iter(results.values())).keys())
+        results["summary"] = {
+            k: float(np.nanmean([v[k] for v in results.values()
+                                  if isinstance(v, dict) and k in v]))
+            for k in keys
+        }
+    else:
+        results["summary"] = {}
+
+    return results
+
+
+def plot_mwm(
+    result: dict,
+    track_names: list | None = None,
+    figsize: tuple = (12, 4),
+) -> plt.Figure:
+    """Bar charts for MWM metrics per track."""
+    track_ids = [k for k in result if k != "summary"]
+    if not track_ids:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, "No data", ha="center")
+        return fig
+
+    names = track_names[:len(track_ids)] if track_names else [f"Track {t}" for t in track_ids]
+    metrics = ["escape_latency_s", "cumulative_proximity_px_s", "CIPL"]
+    labels = ["Escape Latency (s)", "Cumulative Proximity (px·s)", "CIPL"]
+
+    fig, axes = plt.subplots(1, len(metrics), figsize=figsize)
+    for ax, metric, label in zip(axes, metrics, labels):
+        vals = [result[t].get(metric, float("nan")) for t in track_ids]
+        ax.bar(names, vals, color=[f"C{i}" for i in range(len(track_ids))])
+        ax.set_title(label, fontsize=9)
+        ax.tick_params(axis="x", labelsize=7)
+
+    fig.tight_layout()
+    return fig
+
+
+# ── NOTEBOOK BLOCK ────────────────────────────────────────────────────────────
+# The code below uses injected notebook variables: perframe, FPS, track_names, DATA_DIR
+
+import numpy as np  # noqa: F811
+import pandas as pd  # noqa: F811
+import matplotlib.pyplot as plt  # noqa: F811
 from shapely.geometry import Point
 
 # ── Configure for your experiment ────────────────────────────────────────────
@@ -40,7 +166,14 @@ def _get_xy_valid(tracks, node_names, t, keypoint=KEYPOINT):
     frames = np.where(valid)[0]
     return xy[valid, 0], xy[valid, 1], frames
 
-if not perframe.empty and "zone" in perframe.columns:
+# ── NOTEBOOK BLOCK ───────────────────────────────────────────────────────────
+# The body below runs only when this file is injected into a generated
+# notebook, where the managed setup cell has already defined `perframe` (and friends).
+# The globals() guard keeps the module importable as a plain API
+# (`from sleap_pipeline.reference.morris_water_maze import ...`) — without it, import
+# raises NameError and every callable in this file becomes unreachable.
+_IN_NOTEBOOK = "perframe" in globals()
+if _IN_NOTEBOOK and not perframe.empty and "zone" in perframe.columns:
     # Load analysis_config to get platform centroid
     import json
     acfg_path = DATA_DIR / "analysis_config.json"
@@ -131,5 +264,5 @@ if not perframe.empty and "zone" in perframe.columns:
     if platform_cx is None:
         print("\nWarning: platform zone not found in analysis_config.json — cumulative_proximity and CIPL unavailable.")
         print(f"Create a zone named '{PLATFORM_ZONE}' in Step 1 ROI selection.")
-else:
+elif _IN_NOTEBOOK:
     print("perframe is empty or no zone column.")
