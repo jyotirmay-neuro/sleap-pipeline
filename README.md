@@ -174,6 +174,8 @@ sleap-pipeline <exp> --list-videos                   Show registered videos + st
 sleap-pipeline <exp> --edit-config                   Edit pipeline_config.yaml
 sleap-pipeline <exp> --aggregate                     Build cross-video aggregate metrics
 sleap-pipeline <exp> --open-notebook <target>        Open notebook (video ID or "experiment")
+sleap-pipeline <exp> --figures <selection>           Re-render the figure set (no re-run)
+sleap-pipeline <exp> --figures all --gif             ...and the animated occupancy GIF
 sleap-pipeline <exp> --canonical-add-zone <name>     Add zone to canonical list
 sleap-pipeline <exp> --canonical-add-object <name>   Add object to canonical list
 sleap-pipeline <exp> --list-steps                    Show step status
@@ -194,6 +196,38 @@ sleap-pipeline --serial                              Disable parallel execution
 sleap-pipeline --max-parallel N                      Max parallel workers (default: 2)
 sleap-pipeline --version                             Show version
 ```
+
+---
+
+## Figures
+
+Step 6 writes a fixed set of figures to `<vid_dir>/plots/`, one figure per
+question rather than one file per animal per variant. Regenerate them at any
+time with `--figures <selection>`; nothing else needs to re-run.
+
+| Figure | Answers |
+|--------|---------|
+| `tracking_qc.png` | **Read this first.** Detection coverage over time, gap durations, and frame-to-frame displacement outliers that flag identity swaps. Every other number is conditioned on these. |
+| `trajectories/spatial_overview.png` | Where each animal went, coloured by session time. |
+| `heatmaps/occupancy.png` | Dwell time per arena bin, on a scale shared by all panels. |
+| `heatmaps/occupancy_enrichment.png` | Where each animal dwelt *more than chance* — the thigmotaxis / centre-preference result. |
+| `velocity/speed_timeseries.png` | When each animal moved: min/max envelope plus rolling median, with immobility and tracking gaps marked. |
+| `velocity/speed_distribution.png` | Whether `freeze_vel_thresh` is set correctly — it should land in the trough between the rest and locomotion peaks. |
+| `velocity/bout_dynamics.png` | Immobility and locomotion bout-duration survival curves. Bout durations are heavy-tailed, so a mean is not enough. |
+| `time_blocks.png` | Distance, immobility and zone time per 5-minute block — the habituation curve. |
+| `cumulative/cumulative.png` | Cumulative distance, immobility and zone time; slope is rate, endpoint is the session total. |
+| `ethogram/ethogram.png` | Zone occupancy over time plus the totals it sums to. Distinguishes "outside every zone" from "not tracked". |
+| `ethogram/zone_transitions.png` | How the animal moved between zones, not just how long it spent in each. |
+| `interanimal/social_overview.png` | Pairwise distance, proximity bouts, proximity time, and trail following. |
+
+Colour is assigned by job, not by taste: animal identity uses a
+colour-vision-deficiency-safe categorical palette, magnitude uses a
+single-hue sequential ramp, and signed quantities use a diverging ramp with a
+neutral midpoint. See `src/sleap_pipeline/palette.py`; if you change
+`colours.tracks`, re-validate the ordering.
+
+Distances are in pixels unless `metrics.px_per_mm` is set, in which case every
+axis switches to mm and mm/s.
 
 ---
 
@@ -224,6 +258,10 @@ The motion detection module (`src/sleap_pipeline/argos/`) is derived from the [A
 - Breakpoint navigation concepts (jump-to-jump, jump-to-gap, jump-to-new-track) from the Argos review tool
 
 All derived code is marked with attribution headers. The GPL-3.0 license text is included at `src/sleap_pipeline/argos/LICENSE`.
+
+`src/diplomat/` is a **vendored copy** of [DIPLOMAT](https://github.com/TravisWheelerLab/DIPLOMAT) by the **Travis Wheeler Lab**, licensed under **BSD-3-Clause** (license text at `src/diplomat/LICENSE`). It is installed as the top-level `diplomat` package and keeps its own `diplomat` command.
+
+It is vendored rather than depended on because the pipeline needs fixes that are not upstream yet: the in-progress native `sleap-nn` frontend on upstream `develop` did not run, and making it work also required repairing several long-standing bugs in DIPLOMAT's shared numpy helpers. Forked from upstream `db7ce36`; local changes are two commits, each documented in `src/diplomat/VENDORED.md` along with how to replay them onto a newer upstream. If you have `diplomat-track` installed from PyPI, uninstall it — two copies of the `diplomat` package will otherwise compete on `sys.path`.
 
 ---
 
