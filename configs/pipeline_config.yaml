@@ -1,6 +1,6 @@
 # pipeline_config.yaml
 # ====================
-# Configuration for the SLEAP tracking pipeline (v2.0).
+# Configuration for the eight-step SLEAP tracking pipeline.
 #
 # HOW TO USE
 # ----------
@@ -45,7 +45,7 @@ output:
 arena:
   no_crop:                false
   padding_px:             100
-  reference_frame_index:  301
+  reference_frame_index: 0
 
 
 # ── Step 2: Merge + Crop ──────────────────────────────────────────────────────
@@ -401,13 +401,13 @@ stitching:
   heading_weight:     0.3      # Dimensionless: a reversal of heading costs this
                                #   fraction of stitch_dist_thresh. Values > 1 are read
                                #   as the old pixel weight and converted (with a warning).
-  no_link_cost:       200.0    # Cost of leaving a fragment end unlinked; also the
+  no_link_cost: 150.0  # Cost of leaving a fragment end unlinked; also the
                                #   cost of opening a new animal when packing into slots.
 
 
 # ── Step 7: Reconstruct ───────────────────────────────────────────────────────
 interpolation:
-  max_interp_frames:  25       # Max interior NaN gap length to linearly interpolate.
+  max_interp_frames: 15  # Max interior NaN gap length to linearly interpolate.
 
 
 # ── Keypoint filtering (Phase B) ───────────────────────────────────────────
@@ -421,15 +421,15 @@ filtering:
   max_interp_gap_frames: 15      # maximum NaN run to fill (0 = use interpolation.max_interp_frames)
 
 
-# ── Step 8: Metrics ───────────────────────────────────────────────────────────
+# ── Step 7: Metrics ───────────────────────────────────────────────────────────
 metrics:
-  accustomisation_sec:       1800.0   # Seconds to skip from the beginning.
-  freeze_vel_thresh:         10.0     # px/s — below this, animal is considered frozen.
-  heading_dist_thresh:       25.0     # px — skip orientation calc if closer than this.
-  orientation_angle:         120.0    # Full cone angle (degrees) for "facing object" test.
+  accustomisation_sec: 0.0  # Seconds to skip from the beginning.
+  freeze_vel_thresh: 1.0  # px/s — below this, animal is considered frozen.
+  heading_dist_thresh: 20.0  # px — skip orientation calc if closer than this.
+  orientation_angle: 45.0  # Full cone angle (degrees) for "facing object" test.
   bin_size_min:              20       # Rolling window width in minutes.
-  interaction_vicinity_px:   100.0    # px from object boundary for interaction.
-  zone_boundary_width_px:    40.0     # Width of annulus inside each zone boundary.
+  interaction_vicinity_px: 50.0  # px from object boundary for interaction.
+  zone_boundary_width_px: 20.0  # Width of annulus inside each zone boundary.
 
   # ── Signal conditioning ────────────────────────────────────────────────────
   # Speed is a central difference of the thorax path smoothed over this window.
@@ -460,8 +460,8 @@ metrics:
 trajectory_similarity:
   downsample:              10
   sliding_window_min:      20
-  trail_spatial_kernel_px: 60.0
-  trail_min_overlap_frac:  0.4
+  trail_spatial_kernel_px: 30.0
+  trail_min_overlap_frac: 0.3
 
 plot_style:
   dpi:                    300
@@ -472,15 +472,15 @@ plot_style:
   font_size_tick:         9
   font_size_legend:       8
   line_width_track:       1.0
-  line_width_zone:        1.0
-  line_width_object:      1.0
+  line_width_zone: 1.5
+  line_width_object: 1.5
   track_alpha:            0.8
-  zone_line_alpha:        0.7
-  object_line_alpha:      0.7
+  zone_line_alpha: 0.9
+  object_line_alpha: 0.9
   trajectory_cmap:        "viridis"
   heatmap_cmap:           "hot"
   scatter_point_size:     1.0
-  scatter_alpha:          0.05
+  scatter_alpha: 0.03
   background_frame_alpha: 0.5
   gif_fps:                10
   gif_window_min:         5
@@ -503,19 +503,20 @@ colours:
              "#a9a8a2","#7d7c77","#403f3b","#9b9a94"]
 
 
-# ── Step 9: Interactive Visualization ────────────────────────────────────────
+# ── Correction review settings ────────────────────────────────────────
 # Argos-inspired breakpoint detection parameters.
 visualization:
   backend:                   "napari"
+  trail_length: 50
   swap_detection_window:     50
   outlier_jump_threshold_px: 200      # px displacement to flag as a track jump.
   jump_max_frame_gap:        5        # Max frame gap between positions when checking
                                       # for jumps (wider gaps are skipped).
 
 
-# ── Step 10: Labelled Video ───────────────────────────────────────────────────
+# ── Labelled-video rendering ───────────────────────────────────────────────────
 labelled_video:
-  trail_length_frames:  150
+  trail_length_frames: 60
   node_radius_px:       3
   edge_width_px:        1
   node_alpha:           180
@@ -571,3 +572,11 @@ tuning:
     stitch_dist_thresh: [20.0, 300.0]
     heading_weight:     [0.0, 1.0]
     no_link_cost:       [20.0, 400.0]
+
+# Experiment defaults used when metadata provides no override.
+experiment:
+  expected_fps: null
+  fps_tolerance: 0.5
+  accustomisation_sec: 0.0
+  exp_duration_sec: null
+  max_parallel_videos: 2

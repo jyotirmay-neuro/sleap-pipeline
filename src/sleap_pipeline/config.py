@@ -336,11 +336,18 @@ DEFAULTS: dict = {
         ],
     },
     # Step 7: Interactive Track Review & Correction
+    "filtering": {
+        "method": "median",
+        "window_sec": 0.1,
+        "confidence_threshold": 0.0,
+        "max_interp_gap_frames": 15,
+    },
     "visualization": {
         "backend": "napari",
         "outlier_jump_threshold_px": 200,
         "jump_max_frame_gap": 5,
         "trail_length": 50,
+        "swap_detection_window": 50,
     },
     # Step 10: Labelled Video
     "labelled_video": {

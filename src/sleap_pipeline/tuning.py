@@ -145,19 +145,26 @@ def tune_linking(problem: LinkingProblem, opts: Optional[dict] = None) -> pd.Dat
                 trial.set_user_attr(key, value)
         return result["cost"]
 
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    study = optuna.create_study(direction="minimize",
-                                sampler=optuna.samplers.TPESampler(seed=opts["seed"]))
-    # Trial 0 is the config as it stands, clipped into the search range.
-    study.enqueue_trial({k: min(max(type(space[k][0])(v), space[k][0]), space[k][1])
-                         for k, v in current.items()})
-    study.optimize(objective, n_trials=int(opts["trials"]))
+    count = opts["trials"]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("trials must be a positive integer")
 
-    df = study.trials_dataframe(attrs=("number", "value", "params", "user_attrs", "state"))
-    df = df.rename(columns=lambda c: c.replace("params_", "").replace("user_attrs_", ""))
-    df = df.rename(columns={"value": "cost", "number": "trial"})
-    df["is_current_config"] = df["trial"] == 0
-    return df.sort_values("cost", kind="stable").reset_index(drop=True)
+    # Evaluate the actual configuration independently of the search bounds.
+    baseline = {"trial": 0, **current, **problem.evaluate(current),
+                "state": "COMPLETE", "is_current_config": True}
+    rows = [baseline]
+    if count > 1:
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        study = optuna.create_study(
+            direction="minimize",
+            sampler=optuna.samplers.TPESampler(seed=opts["seed"]))
+        study.optimize(objective, n_trials=count - 1)
+        for trial in study.trials:
+            rows.append({"trial": trial.number + 1, **trial.params,
+                         **trial.user_attrs, "cost": trial.value,
+                         "state": trial.state.name, "is_current_config": False})
+    return pd.DataFrame(rows).sort_values("cost", kind="stable").reset_index(drop=True)
+
 
 
 def tune_session(vid_dir: Path, cfg: dict, opts: Optional[dict] = None) -> tuple[pd.DataFrame, Path]:

@@ -98,7 +98,7 @@ analysis = [
 # --tune-linking: joint search over the Step 5 linking settings
 tuning = ["optuna>=3.0"]
 # --coupling --pyspi: the pyspi library of pairwise statistics (3.0: Python >= 3.11)
-coupling = ["pyspi"]
+coupling = ["pyspi>=3.0"]
 
 [project.scripts]
 sleap-pipeline = "sleap_pipeline.cli:main"

@@ -204,7 +204,7 @@ def pyspi_table(series: np.ndarray, names: Sequence[str], config: str = "fast",
 
 
 def directed_summary(spi_long: pd.DataFrame,
-                     prefixes: Sequence[str] = ("te", "gc", "TransferEntropy",
+                     prefixes: Sequence[str] = ("te", "gc", "cgc", "TransferEntropy",
                                                 "ConditionalGranger", "xcorr",
                                                 "LagResolved")) -> pd.DataFrame:
     """The leader/follower-relevant rows of a pyspi table, by SPI name prefix."""

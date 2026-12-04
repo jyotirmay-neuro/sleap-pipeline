@@ -84,3 +84,35 @@ def test_pyspi_table_is_long_form():
     table = cp.pyspi_table(series, ["A1", "A2"], config="fast")
     assert {"spi", "source", "target", "value"} <= set(table.columns)
     assert set(zip(table.source, table.target)) == {("A1", "A2"), ("A2", "A1")}
+
+
+def test_time_shift_controls_break_known_following():
+    positions = _pair(1000)
+    actual = cp.pair_coupling(positions, FPS)
+    actual_r = actual.iloc[0]["velocity_xcorr"]
+    null = []
+    for shift in (150, 300, 450, 600):
+        shifted = positions.copy()
+        shifted[:, 1] = np.roll(shifted[:, 1], shift, axis=0)
+        null.append(cp.pair_coupling(shifted, FPS).iloc[0]["velocity_xcorr"])
+    assert actual_r > .99
+    assert max(null) < .3
+
+
+def test_pyspi_directed_orientation(tmp_path):
+    pytest.importorskip("pyspi")
+    config = tmp_path / "directed.yaml"
+    config.write_text(
+        ".statistics.var:\n  ConditionalGrangerCausality:\n"
+        "    configs:\n      - order: 1\n", encoding="utf-8")
+    rng = np.random.default_rng(321)
+    source = rng.normal(size=1000)
+    target = np.zeros(1000)
+    target[1:] = 1.5 * source[:-1] + rng.normal(scale=.2, size=999)
+    table = cp.pyspi_table(np.stack([source, target]), ["leader", "follower"],
+                           config=str(config), n_jobs=1)
+    forward = table[(table.source == "leader") & (table.target == "follower")].value.iloc[0]
+    reverse = table[(table.source == "follower") & (table.target == "leader")].value.iloc[0]
+    assert np.isfinite(forward) and np.isfinite(reverse)
+    assert forward > reverse + 1
+    assert len(cp.directed_summary(table)) == 2

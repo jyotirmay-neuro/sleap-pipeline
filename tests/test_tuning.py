@@ -79,3 +79,18 @@ def test_search_starts_from_the_current_config_and_leaves_it_alone():
     assert table["cost"].is_monotonic_increasing
     assert set(tuning.PARAMS) <= set(table.columns)
     assert cfg["stitching"] == before
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_baseline_preserves_settings_outside_search(count):
+    pytest.importorskip("optuna")
+    cfg = _cfg()
+    cfg["stitching"]["stitch_dist_thresh"] = 900.0
+    problem = tuning.LinkingProblem(_fragmented(), NODES, cfg, fps=10.0)
+    expected = problem.evaluate(cfg["stitching"])
+    table = tuning.tune_linking(problem, {"trials": count})
+    baseline = table.loc[table.is_current_config].iloc[0]
+    assert len(table) == count
+    assert baseline.stitch_dist_thresh == 900.0
+    assert baseline.cost == pytest.approx(expected["cost"])
+    assert table.loc[~table.is_current_config, "stitch_dist_thresh"].le(300).all()
