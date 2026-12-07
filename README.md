@@ -214,7 +214,7 @@ sleap-pipeline EXP --tune-linking vid01 --trials 50
 
 Zone and object summaries are written to `aggregate/zone_use/`. Coupling reports lagged velocity correlation and trail following by animal pair. Treat these as exploratory measures of association. The optional pyspi measures use speed series with missing values filled. Install the `coupling` extra for pyspi and the `tuning` extra for Optuna. Tuning writes a trial table alongside the video outputs and leaves the settings available for manual review.
 
-See the [standalone workflow](workflow_scripts/README.md) for the recording-specific scripts.
+Recording-specific workflow scripts are kept locally under the ignored workflow_scripts directory.
 
 ## Figures
 

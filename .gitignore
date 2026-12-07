@@ -54,6 +54,5 @@ skills-lock.json
 docs/
 artifacts/
 
-# Workflow scripts ARE tracked — the DIPLOMAT pipeline lives there.
-workflow_scripts/archive/
-workflow_scripts/**/__pycache__/
+# Recording-specific workflows stay local. The reusable toolkit lives in src/.
+/workflow_scripts/
