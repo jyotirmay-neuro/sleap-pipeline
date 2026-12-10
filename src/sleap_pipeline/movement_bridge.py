@@ -103,7 +103,7 @@ def apply_movement_filtering(
     from movement.filtering import (
         filter_by_confidence,
         interpolate_over_time,
-        median_filter,
+        rolling_filter,
         savgol_filter,
     )
 
@@ -121,23 +121,25 @@ def apply_movement_filtering(
         if window_frames % 2 == 0:
             window_frames += 1  # savgol requires odd window
 
-        result = ds
+        position = ds["position"].copy()
 
         # 1. Confidence filter
         if conf_thresh > 0.0 and "confidence" in ds:
-            result = filter_by_confidence(result, threshold=conf_thresh)
+            position = filter_by_confidence(position, ds["confidence"], threshold=conf_thresh)
 
         # 2. Smoothing
         if method == "median":
-            result = median_filter(result, window_length=window_frames)
+            position = rolling_filter(position, window=window_frames, statistic="median")
         elif method == "savgol":
-            result = savgol_filter(result, window_length=window_frames, polyorder=2)
+            position = savgol_filter(position, window=window_frames, polyorder=2)
         # method == "none" → skip
 
         # 3. Interpolation
         if max_gap > 0:
-            result = interpolate_over_time(result, method="linear", max_gap=max_gap)
+            position = interpolate_over_time(position, method="linear", max_gap=max_gap)
 
+        result = ds.copy()
+        result["position"] = position
         return result
     except Exception as exc:
         logger.warning(f"movement filtering failed: {exc}. Returning unfiltered.")
@@ -181,16 +183,15 @@ def extract_kinematics(ds: "xr.Dataset | None") -> dict:
         )
         # movement kinematics operate on the 'position' DataArray
         # results are (frames, keypoints, individuals) — we aggregate over keypoints
-        speed_da = compute_speed(ds)       # (frames, keypoints, individuals)
-        accel_da = compute_acceleration(ds)
-        disp_da = compute_displacement(ds)
+        speed_da = compute_speed(ds["position"])       # (frames, keypoints, individuals)
+        accel_da = compute_acceleration(ds["position"])
+        disp_da = compute_displacement(ds["position"])
 
         def _agg(da):
             """Mean over keypoints → (frames, individuals)."""
-            try:
-                return da.mean(dim="keypoints").values
-            except Exception:
-                return da.values.mean(axis=1)
+            if "space" in da.dims:
+                da = (da ** 2).sum(dim="space", skipna=False) ** 0.5
+            return da.mean(dim="keypoints").transpose("time", "individuals").values
 
         return {
             "speed": _agg(speed_da),

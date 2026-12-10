@@ -129,3 +129,17 @@ def test_metrics_calculator_no_movement_ds_kwarg():
         __import__("sleap_pipeline.metrics", fromlist=["MetricsCalculator"])
         .MetricsCalculator.compute)
     assert "movement_ds" in sig.parameters
+
+
+def test_kinematics_vector_magnitudes_on_constant_motion():
+    pytest.importorskip("movement")
+    from sleap_pipeline.movement_bridge import tracks_to_movement_ds, extract_kinematics
+    tracks = np.zeros((20, 1, 1, 2), dtype=np.float32)
+    tracks[:, 0, 0, 0] = 3 * np.arange(20)
+    tracks[:, 0, 0, 1] = 4 * np.arange(20)
+    ds = tracks_to_movement_ds(tracks, ["body"], fps=10)
+    kin = extract_kinematics(ds)
+    assert kin["speed"].shape == (20, 1)
+    np.testing.assert_allclose(kin["speed"], 50, atol=1e-5)
+    np.testing.assert_allclose(kin["acceleration"][2:-2], 0, atol=1e-4)
+    np.testing.assert_allclose(kin["displacement"][1:], 5, atol=1e-5)
