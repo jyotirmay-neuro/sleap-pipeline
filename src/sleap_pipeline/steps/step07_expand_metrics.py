@@ -51,6 +51,16 @@ def _load_stitched(output_dir: Path, cfg: Optional[dict] = None):
     tracks, node_names, labels = load_slp_to_array(slp_path, max_animals=n_animals)
     if labels.tracks and len(labels.tracks) < tracks.shape[1]:
         tracks = tracks[:, :len(labels.tracks)]     # loader pads to max_animals
+    remap_path = output_dir / "data" / "frame_remap.json"
+    if "sleap_pipeline_frame_count" not in labels.provenance and remap_path.exists():
+        from sleap_pipeline.frame_remap import FrameRemap
+        import numpy as np
+        remap = FrameRemap.load(remap_path)
+        count = remap.total_original_frames if remap.is_identity else remap.n_shortened_frames
+        if len(tracks) > count:
+            if np.isfinite(tracks[count:]).any():
+                raise ValueError("Stitched tracks contain positions beyond the shortened timeline")
+            tracks = tracks[:count]
     skeleton = labels.skeletons[0] if labels.skeletons else None
     track_names = [t.name for t in labels.tracks][:tracks.shape[1]] or None
     return tracks, node_names, skeleton, track_names

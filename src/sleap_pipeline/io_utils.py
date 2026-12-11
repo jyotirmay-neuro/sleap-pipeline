@@ -51,6 +51,19 @@ def labels_to_numpy(labels: sleap_io.Labels) -> Tuple[np.ndarray, List[str]]:
     node_names : list of str
     """
     raw = labels.numpy()
+    frame_count = labels.provenance.get("sleap_pipeline_frame_count")
+    if frame_count is not None:
+        frame_count = int(frame_count)
+        if frame_count < 1:
+            raise ValueError(f"Invalid stored frame count {frame_count}")
+        if any(lf.frame_idx >= frame_count for lf in labels):
+            raise ValueError("Labeled frame exceeds the stored track timeline")
+        if raw.shape[0] < frame_count:
+            padding = np.full((frame_count - raw.shape[0],) + raw.shape[1:],
+                              np.nan, dtype=raw.dtype)
+            raw = np.concatenate([raw, padding], axis=0)
+        else:
+            raw = raw[:frame_count]
     if raw.ndim != 4:
         raise ValueError(f"Unexpected Labels.numpy() shape: {raw.shape}")
     node_names = [n.name for n in labels.skeletons[0].nodes]
@@ -125,7 +138,7 @@ def numpy_to_labels(
         skeletons=[skeleton],
         videos=[video],
         tracks=slp_tracks,
-        provenance=provenance or {},
+        provenance={**(provenance or {}), "sleap_pipeline_frame_count": n_frames},
     )
     return labels
 
@@ -289,7 +302,7 @@ def load_slp_to_array(slp_path: Path, node_names_ref=None,
         return_confidence=True.  NaN where keypoint score is unavailable.
     """
     labels = sleap_io.load_slp(str(slp_path))
-    raw = labels.numpy()
+    raw, _ = labels_to_numpy(labels)
     if raw.ndim != 4:
         raise ValueError(f"Unexpected shape {raw.shape}")
     node_names: List[str] = [n.name for n in labels.skeletons[0].nodes]

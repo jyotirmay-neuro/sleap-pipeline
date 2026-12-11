@@ -11,7 +11,7 @@
 
 ## Remaining
 
-- Exercise the workflow and toolkit correction editors on a real recording through save, reopen and downstream regeneration.
+- Exercise full DIPLOMAT interact re-tracking and correction on long recordings. The default toolkit tweak workflow passed the real-recording round trip below.
 
 - Validate coupling measures against annotated following events and appropriate time-shift controls.
 - Review tracking quality on the completed recordings, including identity swaps and duplicate tracks.
@@ -39,3 +39,25 @@ platform skips remain explicit in pytest output.
 
 The optional-library suite passed 14 tests. Two additional direction and time-shift tests passed.
 Generated-signal validation complements the remaining annotated-recording review.
+
+## Correction GUI validation completed on 2026-12-10
+
+Tested the installed toolkit on the SSH machine using a copy of 240 shortened
+frames from the existing 11214 recording, covering 328 original frames.
+
+- Opened the actual tweak editor and saved an unchanged file.
+- Moved the A4 head point with simulated mouse input and confirmed the save dialog.
+- Reopened the editor and checked that the edited coordinates were retained.
+- Regenerated full-length tracks, metrics, ten figures and the per-video notebook.
+- Verified that shortened frame 20 maps to original frame 27 and retains the edit.
+- Repeated regeneration and verified identical metric output.
+- Used a temporary virtual display because the desktop session was locked.
+- Fixed a frame-count mismatch exposed by this test. New SLP files record the
+  track timeline length, and legacy shortened files use the frame remap.
+- The SSH regression suite passed 791 tests with two skipped.
+
+This exercised the default tweak editor on a short real-data excerpt.
+Full interact re-tracking and whole-session GUI performance remain open.
+Screenshots and the machine-readable acceptance report are retained locally in
+artifacts/validation/20261210-correction-gui and on the SSH machine in
+~/pipeline-validation/correction-gui-20261210.
